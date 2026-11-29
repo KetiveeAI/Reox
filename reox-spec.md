@@ -358,6 +358,36 @@ if let owner = c.parent { println(owner.name); } else { println("gone"); }
 `??` to read a weak or optional reference; accessing a field through `T?`
 directly is a type error.
 
+### Optionals of plain values
+
+`int?`, `float?`, `bool?`, the sized integers and value structs can be
+optional too. Zero and `false` are present values; only `nil` is absent.
+
+```reox
+fn find(a: int) -> int? {
+    if a >= 0 { return a; }
+    return nil;
+}
+
+let n = find(0) ?? 100;          // 0: zero is present
+if let v = find(2) { println(v); }
+if find(-1) == nil { println("absent"); }
+```
+
+- A plain value is accepted where its optional is expected (return,
+  assignment, argument); read it back with `if let` or `??`.
+- An optional can be compared only with `nil`.
+- A plain field read through `?.` (`node?.count`) is an optional of the
+  field's type.
+- A value optional cannot appear in an `extern fn` signature: C has no
+  matching type.
+- `S?` is refused when `S` is a value struct that holds references
+  (a `string` field, for example); use a `ref struct`.
+
+In the generated C a value optional is `struct { bool has; T value; }`
+(`rx_opt_int`, `rx_opt_Point`, ...). Optional references stay nullable
+pointers. Example: `reox-lang/tests/spec/optional_values.rx`.
+
 ### Mutability
 
 A binding declared with `let` cannot be reassigned, and nothing can be mutated

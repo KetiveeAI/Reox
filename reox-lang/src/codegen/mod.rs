@@ -103,6 +103,25 @@ impl CType {
         }
     }
 
+    /// Optional of a plain value (`int?`, `float?`, `bool?`, a sized integer
+    /// or a value struct). C has no spare bit pattern for "absent" in these,
+    /// so they are a `{ has, value }` struct named by `opt_c_name`. Optionals
+    /// of references stay nullable pointers.
+    fn is_value_optional(&self) -> bool {
+        match self {
+            CType::Optional(inner) => matches!(
+                **inner,
+                CType::Int | CType::Float | CType::Bool | CType::Fixed(_) | CType::Value(_)
+            ),
+            _ => false,
+        }
+    }
+
+    /// C struct name of a value optional holding `self`.
+    fn opt_c_name(&self) -> String {
+        format!("rx_opt_{}", self.mangle())
+    }
+
     fn unwrap_optional(&self) -> &CType {
         match self {
             CType::Optional(inner) => inner,
@@ -374,7 +393,9 @@ impl CodeGen {
             CType::Ref(n) => format!("{}*", n),
             CType::Error => "rx_object*".into(),
             CType::Optional(inner) => {
-                if inner.is_ref() {
+                if ty.is_value_optional() {
+                    inner.opt_c_name()
+                } else if inner.is_ref() {
                     self.c_name(inner)
                 } else {
                     format!("{}*", self.c_name(inner))
@@ -576,11 +597,41 @@ impl CodeGen {
         }
     }
 
+    /// A value optional copies its payload bitwise, which is only correct
+    /// when the payload owns no references. `Value?` of a struct that holds
+    /// references is refused until its copy and release go through ARC.
+    fn reject_unsupported_optional(&self, ty: &CType, span: Span) -> Result<(), CodegenError> {
+        if let CType::Optional(inner) = ty {
+            if let CType::Value(n) = inner.as_ref() {
+                if self.value_has_refs(n) {
+                    return Err(CodegenError::new(
+                        format!(
+                            "optional of '{0}' is not supported: '{0}' is a value type that holds references; \
+                             declare it as a 'ref struct' or make the field optional instead",
+                            n
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `typedef struct { bool has; T value; } rx_opt_T;` for one payload type.
+    fn emit_opt_typedef(&mut self, inner: &CType) {
+        let payload = self.c_name(inner);
+        self.emit_line(&format!("typedef struct {{ bool has; {} value; }} {};", payload, inner.opt_c_name()));
+    }
+
     fn zero_value(&self, ty: &CType) -> String {
         if ty.is_ref() {
             "NULL".into()
         } else if let CType::Value(n) = ty {
             format!("({}){{0}}", n)
+        } else if ty.is_value_optional() {
+            // has = false: the absent value
+            format!("({}){{0}}", self.c_name(ty))
         } else if matches!(ty, CType::Optional(_)) {
             "NULL".into()
         } else {
@@ -650,6 +701,20 @@ impl CodeGen {
         }
         self.emit_line("");
 
+        // Value optionals of the built-in scalar types (`int?`, `float?`, ...).
+        // Those of value structs and variants follow each definition below.
+        for scalar in [
+            CType::Int, CType::Float, CType::Bool,
+            CType::Fixed("int8_t"), CType::Fixed("uint8_t"),
+            CType::Fixed("int16_t"), CType::Fixed("uint16_t"),
+            CType::Fixed("int32_t"), CType::Fixed("uint32_t"),
+            CType::Fixed("int64_t"), CType::Fixed("uint64_t"),
+            CType::Fixed("size_t"),
+        ] {
+            self.emit_opt_typedef(&scalar);
+        }
+        self.emit_line("");
+
         // Forward declarations for structs and variants
         for decl in &ast.declarations {
             match decl {
@@ -675,10 +740,18 @@ impl CodeGen {
             match decl {
                 Decl::Variant(v) => {
                     self.gen_variant(v);
+                    self.emit_opt_typedef(&CType::Value(v.name.clone()));
                     self.emit_line("");
                 }
                 Decl::Struct(s) => {
+                    for field in &s.fields {
+                        let field_ty = self.ctype(&field.ty);
+                        self.reject_unsupported_optional(&field_ty, field.span)?;
+                    }
                     self.gen_struct(s);
+                    if !s.is_ref {
+                        self.emit_opt_typedef(&CType::Value(s.name.clone()));
+                    }
                     self.emit_line("");
                 }
                 _ => {}
@@ -711,6 +784,21 @@ impl CodeGen {
         // Generate extern declarations
         for decl in &ast.declarations {
             if let Decl::Extern(e) = decl {
+                // C has no type for a value optional, so it cannot cross the
+                // extern boundary in either direction.
+                let ret = e.return_type.as_ref().map(|t| (self.ctype(t), e.span));
+                let params = e.params.iter().map(|p| (self.ctype(&p.ty), p.span));
+                for (ty, span) in params.chain(ret) {
+                    if ty.is_value_optional() {
+                        return Err(CodegenError::new(
+                            format!(
+                                "'{}' cannot be used in the signature of extern fn '{}': C has no matching type",
+                                ty.display(), e.name
+                            ),
+                            span,
+                        ));
+                    }
+                }
                 self.gen_extern(e);
             }
         }
@@ -1555,6 +1643,11 @@ impl CodeGen {
 
     fn gen_function_named(&mut self, name: &str, f: &FnDecl, self_type: Option<&str>) -> Result<(), CodegenError> {
         let ret = f.return_type.as_ref().map(|t| self.ctype(t)).unwrap_or(CType::Void);
+        self.reject_unsupported_optional(&ret, f.span)?;
+        for p in &f.params {
+            let param_ty = self.ctype(&p.ty);
+            self.reject_unsupported_optional(&param_ty, p.span)?;
+        }
         let sig = self.fn_signature(name, f, self_type);
         self.emit_line(&format!("{} {{", sig));
         self.indent();
@@ -1789,6 +1882,7 @@ impl CodeGen {
         };
         let inferred = init.as_ref().map(|e| self.infer_type(e));
         let ty = declared.clone().or(inferred.clone()).unwrap_or(CType::Unknown);
+        self.reject_unsupported_optional(&ty, l.span)?;
 
         if l.is_weak {
             // Weak binding: a handle into the weak table, dropped at scope exit.
@@ -1892,6 +1986,40 @@ impl CodeGen {
             let cond = self.hoist(&i.condition)?;
             let ty = self.infer_type(&cond);
             let inner = ty.unwrap_optional().clone();
+            if ty.is_value_optional() {
+                // The optional is evaluated once into a holder; the binding
+                // exists only in the branch where a value is present.
+                self.reject_unsupported_optional(&ty, i.span)?;
+                let holder = format!("__rx_opt_{}", name);
+                self.emit_line("{");
+                self.indent();
+                self.push_scope(ScopeKind::Block);
+                let c = self.c_name(&ty);
+                self.emit_indent();
+                self.emit(&format!("{} {} = ", c, holder));
+                self.gen_expr_owned(&cond, &ty)?;
+                self.emit(";\n");
+                self.emit_stmt_temp_releases();
+                self.emit_line(&format!("if ({}.has) {{", holder));
+                self.indent();
+                self.push_scope(ScopeKind::Block);
+                self.emit_line(&format!("{} {} = {}.value;", self.c_name(&inner), name, holder));
+                self.declare_local(name, &inner, false);
+                self.gen_scoped_block(&i.then_block, ScopeKind::Block)?;
+                self.pop_scope();
+                self.dedent();
+                if let Some(else_block) = &i.else_block {
+                    self.emit_line("} else {");
+                    self.indent();
+                    self.gen_scoped_block(else_block, ScopeKind::Block)?;
+                    self.dedent();
+                }
+                self.emit_line("}");
+                self.pop_scope();
+                self.dedent();
+                self.emit_line("}");
+                return Ok(());
+            }
             self.emit_line("{");
             self.indent();
             self.push_scope(ScopeKind::Block);
@@ -2405,6 +2533,12 @@ impl CodeGen {
     fn gen_expr_borrowed(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<(), CodegenError> {
         let ty = self.infer_type(expr);
         let (text, owned) = self.capture(|g| g.gen_expr_ctx(expr, expected))?;
+        // A plain value passed where a value optional is expected (argument,
+        // assignment) is wrapped as present.
+        let text = match expected {
+            Some(target) if target.is_value_optional() => self.coerce(&text, &ty, target),
+            _ => text,
+        };
         if owned && self.needs_release(&ty) {
             let tmp = self.new_temp(&ty, true);
             self.emit(&format!("({} = {})", tmp, text));
@@ -2431,6 +2565,17 @@ impl CodeGen {
 
     /// Casts needed when a value of type `from` is stored into `to`.
     fn coerce(&self, text: &str, from: &CType, to: &CType) -> String {
+        if to.is_value_optional() {
+            return match from {
+                // Already an optional (or `nil`, emitted as the absent value).
+                CType::Optional(_) => text.to_string(),
+                // A type the compiler could not infer is left alone, so a
+                // mismatch is a C compile error and never a silent wrap.
+                CType::Unknown | CType::Void => text.to_string(),
+                // T stored into T?: present.
+                _ => format!("(({}){{ true, {} }})", self.c_name(to), text),
+            };
+        }
         match (from, to) {
             (CType::Ref(_), CType::Error) | (CType::Optional(_), CType::Error) => format!("((rx_object*){})", text),
             (CType::Error, CType::Ref(n)) => format!("(({}*){})", n, text),
@@ -2697,6 +2842,26 @@ impl CodeGen {
                         _ => return Err(CodegenError::new("operator is not defined for strings", *span)),
                     }
                 }
+                // `x == nil` / `x != nil` on a value optional reads its flag.
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let side = match (left.as_ref(), right.as_ref()) {
+                        (other, Expr::Nil(_)) if lt.is_value_optional() => Some(other),
+                        (Expr::Nil(_), other) if rt.is_value_optional() => Some(other),
+                        _ => None,
+                    };
+                    if let Some(operand) = side {
+                        self.emit(if *op == BinOp::Eq { "(!(" } else { "((" });
+                        self.gen_expr_borrowed(operand, None)?;
+                        self.emit(").has)");
+                        return Ok(false);
+                    }
+                    if lt.is_value_optional() || rt.is_value_optional() {
+                        return Err(CodegenError::new(
+                            "an optional value can only be compared with 'nil'; unwrap it with 'if let' or '??' first",
+                            *span,
+                        ));
+                    }
+                }
                 self.emit("(");
                 self.gen_expr_borrowed(left, None)?;
                 self.emit(&format!(" {} ", self.binop_to_c(op)));
@@ -2919,6 +3084,12 @@ impl CodeGen {
                 let (ltext, lowned) = self.capture(|g| g.gen_expr_ctx(left, None))?;
                 let release = lowned && self.needs_release(&scratch_ty);
                 let tmp = self.new_temp(&scratch_ty, release);
+                if scratch_ty.is_value_optional() {
+                    self.emit(&format!("((({} = {}).has) ? {}.value : ", tmp, ltext, tmp));
+                    self.gen_expr_borrowed(right, Some(&result_ty))?;
+                    self.emit(")");
+                    return Ok(false);
+                }
                 let zero = self.zero_value(&scratch_ty);
                 self.emit(&format!("((({} = {}) != {}) ? {} : ", tmp, ltext, zero, tmp));
                 self.gen_expr_borrowed(right, Some(&result_ty))?;
@@ -2946,7 +3117,12 @@ impl CodeGen {
                     self.emit(&format!("((({} = {}) != NULL) ? (({})rx_weak_load({}->{})) : {})", tmp, otext, c, tmp, field, zero));
                     return Ok(true);
                 }
-                self.emit(&format!("((({} = {}) != NULL) ? {}->{} : {})", tmp, otext, tmp, field, zero));
+                // A plain-value field read through `?.` is a value optional:
+                // present when the object is, absent otherwise.
+                let (field_ty, _) = self.struct_field(&name, field)
+                    .ok_or_else(|| CodegenError::new(format!("'{}' has no field '{}'", name, field), *span))?;
+                let read = self.coerce(&format!("{}->{}", tmp, field), &field_ty, &result_ty);
+                self.emit(&format!("((({} = {}) != NULL) ? {} : {})", tmp, otext, read, zero));
                 Ok(false)
             }
             Expr::TrailingClosure(callee, body, _) => {
@@ -2961,7 +3137,13 @@ impl CodeGen {
                 Ok(false)
             }
             Expr::Nil(_) => {
-                self.emit("NULL");
+                match expected {
+                    Some(target) if target.is_value_optional() => {
+                        let absent = self.zero_value(target);
+                        self.emit(&absent);
+                    }
+                    _ => self.emit("NULL"),
+                }
                 Ok(false)
             }
             Expr::Await(operand, _) => {

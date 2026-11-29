@@ -132,6 +132,53 @@ fn protocol_drawable_example_runs() {
 }
 
 #[test]
+fn optional_values_example_runs() {
+    // Zero and false are present values; only `nil` is absent.
+    run_in_interpreter("optional_values.rx");
+    if let Some(out) = run_in_c("optional_values.rx") {
+        assert_eq!(out, "7\n0\n100\n2\n-1\n11\n-1\n1\n8\n45\n0\n2\n7\n3\n-5\n6\n");
+    }
+}
+
+/// Compile `source` to C and return the first codegen or type error.
+fn compile_error(name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("reox-spec-err-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(format!("{}.rx", name));
+    std::fs::write(&path, source).expect("write source");
+    match compile_file(&path) {
+        Ok(_) => panic!("{} compiled, an error was expected", name),
+        Err((diags, sources)) => sources.render(&diags),
+    }
+}
+
+#[test]
+fn value_optional_in_an_extern_signature_is_an_error() {
+    let msg = compile_error("extern_opt", "extern fn probe(v: int?) -> int;\nfn main() { }\n");
+    assert!(msg.contains("'int?' cannot be used in the signature of extern fn 'probe'"), "{}", msg);
+    let msg = compile_error("extern_opt_ret", "extern fn probe() -> float?;\nfn main() { }\n");
+    assert!(msg.contains("'float?' cannot be used in the signature of extern fn 'probe'"), "{}", msg);
+}
+
+#[test]
+fn optional_of_a_value_struct_holding_references_is_an_error() {
+    let msg = compile_error(
+        "opt_refs",
+        "struct Named { name: string }\nfn pick(ok: bool) -> Named? { return nil; }\nfn main() { }\n",
+    );
+    assert!(msg.contains("optional of 'Named' is not supported"), "{}", msg);
+}
+
+#[test]
+fn value_optional_compared_with_a_value_is_an_error() {
+    let msg = compile_error(
+        "opt_cmp",
+        "fn find() -> int? { return 1; }\nfn main() { if find() == 1 { } }\n",
+    );
+    assert!(msg.contains("cannot compare 'int?' and 'int'"), "{}", msg);
+}
+
+#[test]
 fn spec_example_sources_are_in_the_corpus_directory() {
     assert!(Path::new(&crate_root().join("tests/spec/shapes.rx")).is_file());
 }
