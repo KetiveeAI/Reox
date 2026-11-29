@@ -85,13 +85,15 @@ linux:
 # the heap (desktop/lib/nx_malloc.c), the libc subset (desktop/lib/libc_stubs.c,
 # sdk/crt/rx_mem_neolyx.c) and the nx_*/nxgfx_*/reox_* API of gui/nxrender_c.
 # nxsyscall.h wrappers are static inline and never appear here.
+# sort and comm run in the C locale so both lists are in the byte order comm
+# expects whatever locale the developer's shell uses.
 NEOLYX_ALLOWED_EXTERNS := malloc free calloc realloc strlen memcpy memset memmove \
                           memcmp strcmp strncmp strdup nx_malloc nx_mfree
 symcheck:
 	$(MAKE) PLATFORM=neolyx NEOLYX_ROOT=$(NEOLYX_ROOT)
-	@nm -u librx_neolyx.a | awk '{print $$2}' | sort -u > build/neolyx/undefined.txt
-	@nm --defined-only librx_neolyx.a | awk 'NF==3 {print $$3}' | sort -u > build/neolyx/defined.txt
-	@bad=$$(comm -23 build/neolyx/undefined.txt build/neolyx/defined.txt \
+	@nm -u librx_neolyx.a | awk '{print $$2}' | LC_ALL=C sort -u > build/neolyx/undefined.txt
+	@nm --defined-only librx_neolyx.a | awk 'NF==3 {print $$3}' | LC_ALL=C sort -u > build/neolyx/defined.txt
+	@bad=$$(LC_ALL=C comm -23 build/neolyx/undefined.txt build/neolyx/defined.txt \
 	    | grep -vxE '$(subst $(eval) ,|,$(NEOLYX_ALLOWED_EXTERNS))' \
 	    | grep -vE '^(nx_|nxgfx_|reox_)' || true); \
 	if [ -n "$$bad" ]; then \
