@@ -1,0 +1,103 @@
+// reox-spec.md, "Optionals": optionals of plain values (`int?`, `float?`,
+// `bool?`, value structs). Zero and false are present values, not `nil`.
+
+struct Point {
+    x: int,
+    y: int
+}
+
+ref struct Node {
+    count: int
+}
+
+fn find(a: int) -> int? {
+    if a >= 0 {
+        return a;
+    }
+    return nil;
+}
+
+fn half(a: float) -> float? {
+    if a < 0.0 {
+        return nil;
+    }
+    return a / 2.0;
+}
+
+fn flag(known: bool) -> bool? {
+    if known {
+        return false;
+    }
+    return nil;
+}
+
+fn corner(ok: bool) -> Point? {
+    if ok {
+        return Point { x: 3, y: 4 };
+    }
+    return nil;
+}
+
+fn or_minus_one(v: int?) -> int {
+    return v ?? -1;
+}
+
+fn main() {
+    // present, including the zero value
+    println(find(7) ?? 100);
+    println(find(0) ?? 100);
+    // absent
+    println(find(-1) ?? 100);
+
+    if let v = find(2) {
+        println(v);
+    } else {
+        println(-1);
+    }
+    if let v = find(-2) {
+        println(v);
+    } else {
+        println(-1);
+    }
+
+    // a plain value and nil passed where an optional is expected
+    println(or_minus_one(11));
+    println(or_minus_one(nil));
+
+    // assignment and comparison with nil
+    let mut m: int? = nil;
+    if m == nil {
+        println(1);
+    }
+    m = 8;
+    if m != nil {
+        println(m ?? 0);
+    }
+
+    // float, bool and value struct payloads
+    if let h = half(9.0) {
+        if h > 4.0 {
+            println(45);
+        }
+    }
+    if let f = flag(true) {
+        if !f {
+            println(0);
+        }
+    }
+    if flag(false) == nil {
+        println(2);
+    }
+    if let p = corner(true) {
+        println(p.x + p.y);
+    }
+    if corner(false) == nil {
+        println(3);
+    }
+
+    // a plain field read through `?.`
+    let none: Node? = nil;
+    println(none?.count ?? -5);
+    let some: Node? = Node { count: 6 };
+    println(some?.count ?? -5);
+}
