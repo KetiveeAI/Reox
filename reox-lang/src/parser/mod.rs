@@ -1057,7 +1057,7 @@ impl<'a> Parser<'a> {
 
     fn parse_factor(&mut self) -> Result<Expr, ParseError> {
         let base_depth = self.depth;
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_cast()?;
 
         while let Some(op) = self.match_map(&[
             (TokenKind::Star, BinOp::Mul),
@@ -1066,12 +1066,31 @@ impl<'a> Parser<'a> {
         ]) {
             self.chain_link()?;
             let span = self.peek().span;
-            let right = self.parse_unary()?;
+            let right = self.parse_cast()?;
             left = Expr::Binary(Box::new(left), op, Box::new(right), span);
         }
 
         self.depth = base_depth;
         Ok(left)
+    }
+
+    /// Cast: `expr as Type`. Binds tighter than `*` and looser than the
+    /// prefix operators, so `-x as int * 2` is `((-x) as int) * 2`.
+    /// `as` is a contextual word: it stays usable as a name elsewhere.
+    fn parse_cast(&mut self) -> Result<Expr, ParseError> {
+        let base_depth = self.depth;
+        let mut expr = self.parse_unary()?;
+        loop {
+            let span = self.peek().span;
+            if !self.match_contextual("as") {
+                break;
+            }
+            self.chain_link()?;
+            let target = self.parse_type()?;
+            expr = Expr::Cast(Box::new(expr), target, span);
+        }
+        self.depth = base_depth;
+        Ok(expr)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ParseError> {

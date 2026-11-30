@@ -631,6 +631,48 @@ pub struct RuntimeError {
     pub span: Option<Span>,
 }
 
+/// `value as target` with the rules of the compiled program: numeric types
+/// only, the fraction of a float is dropped, and a value that does not fit
+/// the target is an error. Integers are held as i64 here, so a `u64` above
+/// i64::MAX keeps its bit pattern.
+fn cast_value(value: Value, target: &crate::parser::Type) -> Result<Value, RuntimeError> {
+    use crate::parser::Type;
+    // Inclusive range of an integer target; None for float.
+    let (name, range): (&str, Option<(i128, i128)>) = match target {
+        Type::Float => ("float", None),
+        Type::Int => ("int", Some((i64::MIN as i128, i64::MAX as i128))),
+        Type::I8 => ("i8", Some((i8::MIN as i128, i8::MAX as i128))),
+        Type::I16 => ("i16", Some((i16::MIN as i128, i16::MAX as i128))),
+        Type::I32 => ("i32", Some((i32::MIN as i128, i32::MAX as i128))),
+        Type::I64 => ("i64", Some((i64::MIN as i128, i64::MAX as i128))),
+        Type::U8 => ("u8", Some((0, u8::MAX as i128))),
+        Type::U16 => ("u16", Some((0, u16::MAX as i128))),
+        Type::U32 => ("u32", Some((0, u32::MAX as i128))),
+        Type::U64 => ("u64", Some((0, u64::MAX as i128))),
+        Type::USize => ("usize", Some((0, u64::MAX as i128))),
+        _ => return Err(RuntimeError::new("'as' converts between numeric types only")),
+    };
+    let does_not_fit = || RuntimeError::new(format!("cast failed: the value does not fit in '{}'", name));
+    match (value, range) {
+        (Value::Int(i), None) => Ok(Value::Float(i as f64)),
+        (Value::Float(f), None) => Ok(Value::Float(f)),
+        (Value::Int(i), Some((lo, hi))) => {
+            if (i as i128) < lo || (i as i128) > hi { Err(does_not_fit()) } else { Ok(Value::Int(i)) }
+        }
+        (Value::Float(f), Some((lo, hi))) => {
+            // NaN fails every comparison. Both bounds are exact in f64:
+            // lo is 0 or a power of two, hi + 1 is a power of two.
+            let whole = f.trunc();
+            if whole >= lo as f64 && whole < (hi + 1) as f64 {
+                Ok(Value::Int(whole as i128 as i64))
+            } else {
+                Err(does_not_fit())
+            }
+        }
+        _ => Err(RuntimeError::new("'as' converts between numeric types only")),
+    }
+}
+
 impl RuntimeError {
     pub fn new(m: impl Into<String>) -> Self { Self { message: m.into(), span: None } }
 
@@ -1305,6 +1347,10 @@ impl Interpreter {
             },
             // Await: await expr (simplified, just evaluates the expr)
             Expr::Await(inner, _) => self.expr(inner),
+            Expr::Cast(inner, target, span) => {
+                let value = self.expr(inner)?;
+                cast_value(value, target).map_err(|e| e.with_span(*span))
+            }
             // The interpreter has no Result plumbing: a throwing call either
             // returns its value or raises the thrown error directly.
             Expr::Try(inner, _) => self.expr(inner),

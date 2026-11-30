@@ -285,6 +285,7 @@ impl<'a> Lowerer<'a> {
                 Expr::TrailingClosure(Box::new(self.expr(callee)), Box::new(self.block(body)), *s)
             }
             Expr::Await(x, s) => Expr::Await(Box::new(self.expr(x)), *s),
+            Expr::Cast(x, t, s) => Expr::Cast(Box::new(self.expr(x)), self.ty(t), *s),
             Expr::Try(x, s) => Expr::Try(Box::new(self.expr(x)), *s),
             Expr::Range(a, b, s) => Expr::Range(Box::new(self.expr(a)), Box::new(self.expr(b)), *s),
             Expr::Action(params, ret, body, s) => Expr::Action(

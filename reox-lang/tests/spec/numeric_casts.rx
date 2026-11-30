@@ -1,0 +1,51 @@
+// reox-spec.md, "Numeric casts": `as` converts between numeric types.
+// The fraction of a float is dropped; a value that does not fit the target
+// stops the program (see the failing cases in tests/spec_examples.rs).
+
+fn half(n: int) -> float {
+    return n as float / 2.0;
+}
+
+fn low_byte(n: int) -> u8 {
+    return (n % 256) as u8;
+}
+
+fn main() {
+    // float to int drops the fraction, toward zero
+    println(3.99 as int);
+    println(-3.99 as int);
+
+    // int to float
+    let h: float = half(7);
+    if h > 3.4 {
+        if h < 3.6 {
+            println(35);
+        }
+    }
+
+    // narrowing that fits
+    let small: i8 = 127 as i8;
+    println(small as int);
+    let lowest: i8 = -128 as i8;
+    println(lowest as int);
+    let byte: u8 = low_byte(511);
+    println(byte as int);
+    let wide: u16 = 65535 as u16;
+    println(wide as int);
+
+    // widening and unsigned to signed
+    let a: i32 = 2147483647 as i32;
+    let b: i64 = a as i64;
+    println(b as int);
+    let c: u32 = 4000000000 as u32;
+    println(c as int);
+
+    // precedence: `as` binds tighter than `*`, looser than unary minus
+    println(2.9 as int * 10);
+    println(-2.9 as int);
+
+    // a cast of a cast, and a float bound that fits exactly
+    println(300.7 as int as u16 as int);
+    println(255.9 as u8 as int);
+    println(-0.5 as u8 as int);
+}

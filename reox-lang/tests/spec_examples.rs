@@ -179,6 +179,125 @@ fn value_optional_compared_with_a_value_is_an_error() {
 }
 
 #[test]
+fn numeric_casts_example_runs() {
+    run_in_interpreter("numeric_casts.rx");
+    if let Some(out) = run_in_c("numeric_casts.rx") {
+        assert_eq!(out, "3\n-3\n35\n127\n-128\n255\n65535\n2147483647\n4000000000\n20\n-2\n300\n255\n0\n");
+    }
+}
+
+/// Build `source` as a host C program and run it. Returns whether it exited
+/// with success, its stdout and its stderr; None when gcc or the runtime
+/// library is unavailable.
+fn run_source_in_c(name: &str, source: &str) -> Option<(bool, String, String)> {
+    if !have_gcc() {
+        eprintln!("gcc not found, skipping the C build of {}", name);
+        return None;
+    }
+    let lib = match runtime_lib() {
+        Some(lib) => lib,
+        None => {
+            eprintln!("runtime library could not be built, skipping the C build of {}", name);
+            return None;
+        }
+    };
+    let dir = std::env::temp_dir().join(format!("reox-spec-run-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let rx_path = dir.join(format!("{}.rx", name));
+    std::fs::write(&rx_path, source).expect("write source");
+    let (c_code, _) = compile_file(&rx_path).unwrap_or_else(|(diags, sources)| panic!("{}", sources.render(&diags)));
+    let c_path = dir.join(format!("{}.c", name));
+    let exe = dir.join("program");
+    std::fs::write(&c_path, &c_code).expect("write C");
+    let mut gcc = Command::new("gcc");
+    gcc.args(["-std=gnu11", "-w", "-I"]).arg(crate_root().join("runtime"))
+        .arg("-o").arg(&exe).arg(&c_path).arg(&lib).arg("-lm");
+    for flag in sdl_libs() {
+        gcc.arg(flag);
+    }
+    let build = gcc.output().expect("run gcc");
+    assert!(build.status.success(), "gcc failed for {}:\n{}\n--- generated C ---\n{}",
+            name, String::from_utf8_lossy(&build.stderr), c_code);
+    let run = Command::new(&exe).output().expect("run program");
+    Some((
+        run.status.success(),
+        String::from_utf8_lossy(&run.stdout).into_owned(),
+        String::from_utf8_lossy(&run.stderr).into_owned(),
+    ))
+}
+
+/// Run `source` in the interpreter and return the runtime error message.
+fn interpreter_error(name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("reox-spec-interp-{}-{}", std::process::id(), name));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(format!("{}.rx", name));
+    std::fs::write(&path, source).expect("write source");
+    let (ast, sources) = check_file(&path).unwrap_or_else(|(diags, sources)| panic!("{}", sources.render(&diags)));
+    match reoxc::interpreter::eval(&ast) {
+        Ok(_) => panic!("{} ran to the end, a runtime error was expected", name),
+        Err(e) => sources.render(&[e.into()]),
+    }
+}
+
+#[test]
+fn a_cast_that_does_not_fit_stops_the_program() {
+    // (name, expression of type int or float, target type). Each value is
+    // just outside the target's range, or not a number at all.
+    let cases: [(&str, &str, &str, &str); 9] = [
+        ("int_to_u8_high", "let v: int = 256;", "v", "u8"),
+        ("int_to_u8_negative", "let v: int = -1;", "v", "u8"),
+        ("int_to_i8_high", "let v: int = 128;", "v", "i8"),
+        ("int_to_i8_low", "let v: int = -129;", "v", "i8"),
+        ("int_to_u64_negative", "let v: int = -1;", "v", "u64"),
+        ("float_to_u8_high", "let v: float = 256.0;", "v", "u8"),
+        ("float_to_u8_negative", "let v: float = -1.0;", "v", "u8"),
+        ("float_to_int_huge", "let v: float = 10000000000000000000.0;", "v", "int"),
+        ("float_nan_to_int", "let z: float = 0.0; let v: float = z / z;", "v", "int"),
+    ];
+    for (name, setup, value, target) in cases {
+        let source = format!(
+            "fn main() {{\n    println(1);\n    {}\n    let r: {} = {} as {};\n    println(2);\n}}\n",
+            setup, target, value, target
+        );
+        let wanted = format!("cast failed: the value does not fit in '{}'", target);
+        // The interpreter refuses to divide a float by zero, so the NaN
+        // case exists only in the compiled program.
+        if name != "float_nan_to_int" {
+            let msg = interpreter_error(name, &source);
+            assert!(msg.contains(&wanted), "{} in the interpreter: {}", name, msg);
+        }
+        if let Some((ok, out, err)) = run_source_in_c(name, &source) {
+            assert!(!ok, "{} exited with success", name);
+            assert_eq!(out, "1\n", "{} must stop at the cast", name);
+            assert!(err.contains(&wanted), "{} stderr: {}", name, err);
+        }
+    }
+}
+
+#[test]
+fn a_cast_between_non_numeric_types_is_an_error() {
+    let msg = compile_error("cast_from_string", "fn main() { let n: int = \"12\" as int; }\n");
+    assert!(msg.contains("cannot cast 'string' to 'int'"), "{}", msg);
+    let msg = compile_error("cast_to_string", "fn main() { let s: string = 12 as string; }\n");
+    assert!(msg.contains("cannot cast to 'string'"), "{}", msg);
+    let msg = compile_error("cast_to_bool", "fn main() { let b: bool = 1 as bool; }\n");
+    assert!(msg.contains("cannot cast to 'bool'"), "{}", msg);
+    let msg = compile_error("cast_from_bool", "fn main() { let n: int = true as int; }\n");
+    assert!(msg.contains("cannot cast 'bool' to 'int'"), "{}", msg);
+}
+
+#[test]
+fn as_is_still_usable_as_a_name() {
+    let dir = std::env::temp_dir().join(format!("reox-spec-as-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("as_name.rx");
+    std::fs::write(&path, "fn main() {\n    let as: int = 4;\n    println(as + 1);\n}\n").expect("write source");
+    if let Err((diags, sources)) = check_file(&path) {
+        panic!("{}", sources.render(&diags));
+    }
+}
+
+#[test]
 fn spec_example_sources_are_in_the_corpus_directory() {
     assert!(Path::new(&crate_root().join("tests/spec/shapes.rx")).is_file());
 }

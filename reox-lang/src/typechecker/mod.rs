@@ -2586,6 +2586,34 @@ impl TypeChecker {
                 }
             }
             Expr::Nil(_) => ResolvedType::Unknown,
+            Expr::Cast(operand, target, span) => {
+                // `as` converts between numeric types only. A value that
+                // does not fit the target stops the program at run time.
+                let from = self.infer_expr_type(operand);
+                let from = self.resolve_type(&from);
+                let to = self.resolve_parser_type(target, span);
+                let numeric = |t: &ResolvedType| t.is_integer() || *t == ResolvedType::Float;
+                if to == ResolvedType::Error {
+                    ResolvedType::Error
+                } else if !numeric(&to) {
+                    self.errors.push(TypeError::new(
+                        format!("cannot cast to '{}': 'as' converts between numeric types only", to.display_name()),
+                        span,
+                    ).with_hint("numeric types are int, float, i8, i16, i32, i64, u8, u16, u32, u64 and usize".to_string()));
+                    ResolvedType::Error
+                } else if matches!(from, ResolvedType::Unknown | ResolvedType::Error) {
+                    to
+                } else if !numeric(&from) {
+                    self.errors.push(TypeError::new(
+                        format!("cannot cast '{}' to '{}': 'as' converts between numeric types only",
+                                from.display_name(), to.display_name()),
+                        span,
+                    ));
+                    ResolvedType::Error
+                } else {
+                    to
+                }
+            }
             Expr::Await(operand, _) => {
                 // Await unwraps the async return type - for now return the inner type
                 let operand_ty = self.infer_expr_type(operand);

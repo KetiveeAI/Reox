@@ -375,6 +375,56 @@ extern RX_NORETURN void rx_exit(int code);
 extern RX_NORETURN RX_COLD void rx_panic(rx_string message);
 extern void rx_assert(bool condition, rx_string message);
 
+/* ---- Checked numeric casts (the `as` operator) ----------------------------
+ * The compiler calls these for every conversion that can lose the value.
+ * A value that does not fit the target type stops the program through
+ * rx_panic(message); nothing is clamped or wrapped. Naming: rx_cast_<from>_<to>
+ * with s = signed integer, u = unsigned integer, f = double. */
+
+static inline int64_t rx_cast_s_s(int64_t v, int64_t lo, int64_t hi, rx_string message) {
+    if (v < lo || v > hi) rx_panic(message);
+    return v;
+}
+
+static inline uint64_t rx_cast_s_u(int64_t v, uint64_t max, rx_string message) {
+    if (v < 0 || (uint64_t)v > max) rx_panic(message);
+    return (uint64_t)v;
+}
+
+static inline int64_t rx_cast_u_s(uint64_t v, int64_t hi, rx_string message) {
+    if (v > (uint64_t)hi) rx_panic(message);
+    return (int64_t)v;
+}
+
+static inline uint64_t rx_cast_u_u(uint64_t v, uint64_t max, rx_string message) {
+    if (v > max) rx_panic(message);
+    return v;
+}
+
+/* 2^(bits-1) and 2^bits as doubles; both are exact. bits is 8, 16, 32 or 64. */
+static inline double rx_cast_pow2(int bits) {
+    double p = 1.0;
+    for (int i = 0; i < bits; i++) p *= 2.0;
+    return p;
+}
+
+/* double -> signed integer of `bits` bits. The fraction is dropped. NaN and
+ * infinities fail every comparison below, so they stop the program too.
+ * The value fits when -2^(bits-1) - 1 < v < 2^(bits-1); for 64 bits the
+ * lower bound is written as v >= -2^63 because -2^63 - 1 is not a double. */
+static inline int64_t rx_cast_f_s(double v, int bits, rx_string message) {
+    double limit = rx_cast_pow2(bits - 1);
+    bool low_ok = (bits == 64) ? (v >= -limit) : (v > -limit - 1.0);
+    if (!(low_ok && v < limit)) rx_panic(message);
+    return (int64_t)v;
+}
+
+/* double -> unsigned integer of `bits` bits: fits when -1 < v < 2^bits. */
+static inline uint64_t rx_cast_f_u(double v, int bits, rx_string message) {
+    if (!(v > -1.0 && v < rx_cast_pow2(bits))) rx_panic(message);
+    return (uint64_t)v;
+}
+
 /* Monotonic milliseconds and sleep, through the platform layer. */
 extern uint64_t rx_time_ms(void);
 extern void rx_sleep_ms(uint64_t ms);

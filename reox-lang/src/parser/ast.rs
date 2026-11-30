@@ -271,6 +271,7 @@ pub enum Expr {
     TrailingClosure(Box<Expr>, Box<Block>, Span), // button("Click") { ... }
     Nil(Span),
     Await(Box<Expr>, Span),                        // await expr
+    Cast(Box<Expr>, Type, Span),                   // expr as Type (numeric types only)
     // Range expressions
     Range(Box<Expr>, Box<Expr>, Span),             // start..end (inclusive)
     // Closure/lambda expression
@@ -316,6 +317,7 @@ impl Expr {
             | Expr::TrailingClosure(_, _, s)
             | Expr::Nil(s)
             | Expr::Await(_, s)
+            | Expr::Cast(_, _, s)
             | Expr::Range(_, _, s)
             | Expr::Action(_, _, _, s)
             | Expr::Try(_, s) => *s,
