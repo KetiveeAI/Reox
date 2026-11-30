@@ -358,6 +358,35 @@ if let owner = c.parent { println(owner.name); } else { println("gone"); }
 `??` to read a weak or optional reference; accessing a field through `T?`
 directly is a type error.
 
+### Numeric casts
+
+`value as Type` converts between numeric types: `int`, `float`, `i8`, `i16`,
+`i32`, `i64`, `u8`, `u16`, `u32`, `u64` and `usize`. Nothing else can be
+cast: not `bool`, not `string`, not structs. That is a compile error.
+
+```reox
+let ratio: float = done as float / total as float;
+let percent: int = (ratio * 100.0) as int;
+let level: u8 = percent as u8;
+```
+
+- **Float to integer** drops the fraction, toward zero: `3.99 as int` is `3`,
+  `-3.99 as int` is `-3`.
+- **Integer to float** never fails. An integer too large to be exact in a
+  float becomes the nearest float.
+- **A value that does not fit the target stops the program** with the logged
+  message `cast failed: the value does not fit in 'u8'`. This covers
+  integers outside the target's range, floats outside it, and NaN and
+  infinities. Nothing is clamped and nothing wraps around.
+- **Precedence**: `as` binds tighter than `*` and `/` and looser than the
+  prefix operators. `-x as int * 2` is `((-x) as int) * 2`. Casts chain left
+  to right: `x as int as u16`.
+- `as` is not a reserved word. It can still be used as a name.
+
+In the generated C a cast that can lose the value calls a checked helper
+from `reox_runtime.h` (`rx_cast_s_u` and friends); a cast that cannot (a
+widening one, or any cast to `float`) is a plain C conversion.
+
 ### Optionals of plain values
 
 `int?`, `float?`, `bool?`, the sized integers and value structs can be

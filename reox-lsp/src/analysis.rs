@@ -744,7 +744,8 @@ impl<'a> Indexer<'a> {
             | Expr::PostIncrement(e, _)
             | Expr::PostDecrement(e, _)
             | Expr::OptionalChain(e, _, _)
-            | Expr::Await(e, _) => self.expr(e, parent),
+            | Expr::Await(e, _)
+            | Expr::Cast(e, _, _) => self.expr(e, parent),
             Expr::Call(callee, args, _) => {
                 self.expr(callee, parent);
                 for a in args {

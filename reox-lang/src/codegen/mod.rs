@@ -2193,7 +2193,7 @@ impl CodeGen {
             }
             Expr::Unary(_, e, _) | Expr::Member(e, _, _) | Expr::OptionalChain(e, _, _)
             | Expr::PreIncrement(e, _) | Expr::PreDecrement(e, _) | Expr::PostIncrement(e, _)
-            | Expr::PostDecrement(e, _) | Expr::Await(e, _) => Self::contains_hoistable(e),
+            | Expr::PostDecrement(e, _) | Expr::Await(e, _) | Expr::Cast(e, _, _) => Self::contains_hoistable(e),
             Expr::Call(callee, args, _) => Self::contains_hoistable(callee) || args.iter().any(Self::contains_hoistable),
             Expr::MethodCall(recv, _, _, args, _) => Self::contains_hoistable(recv) || args.iter().any(Self::contains_hoistable),
             Expr::StructLit(_, fields, _) => fields.iter().any(|(_, e)| Self::contains_hoistable(e)),
@@ -2257,6 +2257,7 @@ impl CodeGen {
             Expr::PostIncrement(e, s) => Expr::PostIncrement(b(self.hoist_inner(e)?), *s),
             Expr::PostDecrement(e, s) => Expr::PostDecrement(b(self.hoist_inner(e)?), *s),
             Expr::Await(e, s) => Expr::Await(b(self.hoist_inner(e)?), *s),
+            Expr::Cast(e, t, s) => Expr::Cast(b(self.hoist_inner(e)?), t.clone(), *s),
             Expr::Call(callee, args, s) => {
                 let callee = self.hoist_inner(callee)?;
                 let mut new_args = Vec::with_capacity(args.len());
@@ -2499,6 +2500,7 @@ impl CodeGen {
             Expr::TrailingClosure(c, _, _) => self.infer_type(c),
             Expr::Nil(_) => CType::Optional(Box::new(CType::Unknown)),
             Expr::Await(e, _) => self.infer_type(e),
+            Expr::Cast(_, target, _) => self.ctype(target),
             Expr::Range(_, _, _) => CType::Array(Box::new(CType::Int)),
             Expr::Action(params, ret, _, _) => CType::Function(
                 params.iter().map(|p| self.ctype(&p.ty)).collect(),
@@ -2786,6 +2788,83 @@ impl CodeGen {
             }
             _ => Ok(None),
         }
+    }
+
+    /// How a numeric type is stored: signed or unsigned integer of a bit
+    /// width, or a double. `None` for every other type.
+    fn numeric_shape(ty: &CType) -> Option<(char, u32)> {
+        Some(match ty {
+            CType::Int => ('s', 64),
+            CType::Float => ('f', 64),
+            CType::Fixed("int8_t") => ('s', 8),
+            CType::Fixed("int16_t") => ('s', 16),
+            CType::Fixed("int32_t") => ('s', 32),
+            CType::Fixed("int64_t") => ('s', 64),
+            CType::Fixed("uint8_t") => ('u', 8),
+            CType::Fixed("uint16_t") => ('u', 16),
+            CType::Fixed("uint32_t") => ('u', 32),
+            // usize is 64 bits on every target REOX compiles for (x86-64).
+            CType::Fixed("uint64_t") | CType::Fixed("size_t") => ('u', 64),
+            _ => return None,
+        })
+    }
+
+    /// `operand as target`. Conversions that can lose the value go through
+    /// the rx_cast_* helpers (reox_runtime.h), which stop the program with
+    /// a logged message when the value does not fit; the rest are plain C
+    /// conversions. Integer to float never fails (it rounds to the nearest
+    /// representable value), float to integer drops the fraction.
+    fn gen_cast(&mut self, operand: &Expr, target: &Type, span: Span) -> Result<(), CodegenError> {
+        let to = self.ctype(target);
+        let from = self.infer_type(operand);
+        let (Some((from_kind, from_bits)), Some((to_kind, to_bits))) =
+            (Self::numeric_shape(&from), Self::numeric_shape(&to))
+        else {
+            return Err(CodegenError::new(
+                format!("cannot cast '{}' to '{}': 'as' converts between numeric types only",
+                        from.display(), to.display()),
+                span,
+            ));
+        };
+        let c_to = self.c_name(&to);
+        let reox_name = match target {
+            Type::Int => "int".to_string(),
+            Type::Float => "float".to_string(),
+            Type::USize => "usize".to_string(),
+            _ => format!("{}{}", if to_kind == 's' { 'i' } else { 'u' }, to_bits),
+        };
+        let message = format!("\"cast failed: the value does not fit in '{}'\"", reox_name);
+
+        // (helper call prefix, helper call suffix); None = plain conversion
+        let checked: Option<(String, String)> = match (from_kind, to_kind) {
+            (_, 'f') => None,
+            ('f', 's') => Some(("rx_cast_f_s((double)(".into(), format!("), {}, {})", to_bits, message))),
+            ('f', _) => Some(("rx_cast_f_u((double)(".into(), format!("), {}, {})", to_bits, message))),
+            ('s', 's') if to_bits >= from_bits => None,
+            ('s', 's') => Some(("rx_cast_s_s((int64_t)(".into(),
+                                format!("), INT{0}_MIN, INT{0}_MAX, {1})", to_bits, message))),
+            ('s', _) => Some(("rx_cast_s_u((int64_t)(".into(), format!("), UINT{}_MAX, {})", to_bits, message))),
+            ('u', 's') if to_bits > from_bits => None,
+            ('u', 's') => Some(("rx_cast_u_s((uint64_t)(".into(), format!("), INT{}_MAX, {})", to_bits, message))),
+            ('u', _) if to_bits >= from_bits => None,
+            _ => Some(("rx_cast_u_u((uint64_t)(".into(), format!("), UINT{}_MAX, {})", to_bits, message))),
+        };
+
+        self.emit(&format!("(({})", c_to));
+        match checked {
+            Some((open, close)) => {
+                self.emit(&open);
+                self.gen_expr_borrowed(operand, None)?;
+                self.emit(&close);
+            }
+            None => {
+                self.emit("(");
+                self.gen_expr_borrowed(operand, None)?;
+                self.emit(")");
+            }
+        }
+        self.emit(")");
+        Ok(())
     }
 
     fn gen_expr_inner(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<bool, CodegenError> {
@@ -3144,6 +3223,10 @@ impl CodeGen {
                     }
                     _ => self.emit("NULL"),
                 }
+                Ok(false)
+            }
+            Expr::Cast(operand, target, span) => {
+                self.gen_cast(operand, target, *span)?;
                 Ok(false)
             }
             Expr::Await(operand, _) => {
