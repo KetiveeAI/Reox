@@ -937,6 +937,45 @@ impl Interpreter {
         Ok(Some(result))
     }
 
+    /// A compiler-known method on an array, a string or a map
+    /// (`BUILTIN_METHODS`). `push` stores the grown array back into the
+    /// receiver, so the receiver must be a place.
+    fn builtin_method_call(&mut self, receiver_expr: &Expr, method: &str, args: &[Expr], span: Span) -> Result<Value, RuntimeError> {
+        let receiver = self.expr(receiver_expr)?;
+        let vs = self.eval_args(args)?;
+        match method {
+            "len" => {
+                if !vs.is_empty() {
+                    return Err(RuntimeError::new(format!("'len' takes no arguments, found {}", vs.len())).with_span(span));
+                }
+                match receiver {
+                    Value::Array(v) => Ok(Value::Int(v.len() as i64)),
+                    Value::String(s) => Ok(Value::Int(s.chars().count() as i64)),
+                    Value::Map(m) => Ok(Value::Int(m.len() as i64)),
+                    other => Err(RuntimeError::new(format!("'len' needs an array, string or map, found {}", other.type_name())).with_span(span)),
+                }
+            }
+            "push" => {
+                let mut items = match receiver {
+                    Value::Array(items) => items,
+                    other => return Err(RuntimeError::new(format!("'push' needs an array, found {}", other.type_name())).with_span(span)),
+                };
+                let mut vs = vs;
+                let value = match (vs.pop(), vs.is_empty()) {
+                    (Some(value), true) => value,
+                    _ => return Err(RuntimeError::new("'push' takes exactly one argument").with_span(span)),
+                };
+                if !Self::is_place(receiver_expr) {
+                    return Err(RuntimeError::new("'push' needs a variable, field or element to store into").with_span(span));
+                }
+                items.push(value);
+                self.assign_path(receiver_expr, Value::Array(items)).map_err(|e| e.with_span(span))?;
+                Ok(Value::Nil)
+            }
+            other => Err(RuntimeError::new(format!("unknown built-in method '{}'", other)).with_span(span)),
+        }
+    }
+
     /// Whether `expr` names a place that `assign_path` can store into.
     fn is_place(expr: &Expr) -> bool {
         match expr {
@@ -1230,6 +1269,9 @@ impl Interpreter {
                 }
             },
             Expr::MethodCall(receiver, type_name, method, args, span) => {
+                if builtin_method(type_name, method).is_some() {
+                    return self.builtin_method_call(receiver, method, args, *span);
+                }
                 match self.dispatch_method(receiver, method, args, *span)? {
                     Some(v) => Ok(v),
                     None => Err(RuntimeError::new(format!("type '{}' has no method '{}'", type_name, method))),

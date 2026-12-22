@@ -162,6 +162,41 @@ Methods declared inside `struct`, `extension`, `layer` and `panel` bodies
 take an implicit `self`; `obj.method(args)` dispatches statically and
 compiles to `TypeName_method(TypeName* self, ...)`.
 
+### Methods on arrays, strings and maps
+
+Arrays, strings and maps have a few methods the compiler knows. Each one is
+an existing free function written with the value first; it does nothing the
+free function does not, and the free function keeps working.
+
+| Method | On | Same as | Result |
+|---|---|---|---|
+| `a.len()` | array `[T]` | `len(a)` | `int`, the number of elements |
+| `a.push(x)` | array `[T]` | `push(a, x)` | nothing; `x` must be a `T` |
+| `s.len()` | `string` | `len(s)` | `int` |
+| `m.len()` | map `[string: V]` | `len(m)` | `int`, the number of keys |
+
+```reox
+let mut names: [string] = ["tea"];
+names.push("milk");
+if names.len() > 1 { println(names[1]); }
+```
+
+- **`push` needs a mutable place**, the same rule as `a[i] = x`: a
+  `let mut` variable, or a field or element reached through one
+  (`basket.items.push(x)`, `grid[1].push(x)`). On a `let` variable, a
+  parameter or a temporary it is a compile error.
+- **The receiver's type must be known.** A runtime function's result has no
+  static type, so give the variable one first:
+  `let parts: [string] = str_split(s, ",");` then `parts.len()`.
+- **Optionals have no methods.** Unwrap an `[int]?` with `if let` or `??`
+  before calling `len`.
+- Any other name is a compile error that lists the methods:
+  `'[int]' has no method 'pop'`.
+- A method does not depend on what the program itself calls `len` or
+  `push`; `a.len()` is always the runtime's length.
+
+Example: `reox-lang/tests/spec/method_syntax.rx`.
+
 ### Generics
 
 ```reox

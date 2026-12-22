@@ -17,6 +17,7 @@ use crate::parser::{
     ReturnStmt, IfStmt, WhileStmt, ForStmt, GuardStmt, DeferStmt,
     TryCatchStmt, ThrowStmt, CompoundOp,
     VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl, PanelDecl, ConstDecl, TypeParam, Field,
+    builtin_method, builtin_method_names, BUILTIN_ARRAY, BUILTIN_MAP, BUILTIN_METHODS, BUILTIN_STRING,
 };
 use crate::lexer::Span;
 use crate::modules::ModuleMap;
@@ -1206,6 +1207,24 @@ impl TypeChecker {
         }
 
         let receiver_ty = self.infer_expr_type(receiver);
+        // Arrays, strings and maps (also behind a type alias) have
+        // compiler-known methods.
+        let resolved = self.resolve_type(&receiver_ty);
+        if matches!(resolved, ResolvedType::Array(_) | ResolvedType::String | ResolvedType::Map(_, _)) {
+            return self.check_builtin_method(&resolved, receiver, method, args, call_span, member_span);
+        }
+        if resolved == ResolvedType::Unknown && BUILTIN_METHODS.iter().any(|(_, m, _)| *m == method) {
+            // A runtime function's result has no static type, so the method
+            // cannot be resolved; say how to fix it instead of "no field".
+            for arg in args {
+                self.infer_expr_type(arg);
+            }
+            self.errors.push(TypeError::new(
+                format!("cannot call '{}' here: the type of the value before '.{}' is not known", method, method),
+                member_span,
+            ).with_hint("give the variable a type, for example 'let parts: [string] = ...'".to_string()));
+            return Some(ResolvedType::Error);
+        }
         let type_name = match &receiver_ty {
             ResolvedType::Struct(name) => name.clone(),
             _ => return None,
@@ -1241,6 +1260,60 @@ impl TypeChecker {
         self.check_args(&info.params, args, call_span);
         self.record(SiteKind::Call, *call_span, Resolution::MethodCall { type_name });
         Some(info.ret)
+    }
+
+    /// Check `receiver.method(args)` where the receiver is an array, a
+    /// string or a map. These methods are known to the compiler and map to
+    /// the runtime's free functions (`BUILTIN_METHODS`). Returns `None` for
+    /// any other receiver type.
+    fn check_builtin_method(&mut self, receiver_ty: &ResolvedType, receiver: &Expr, method: &str, args: &[Expr], call_span: &Span, member_span: &Span) -> Option<ResolvedType> {
+        let kind = match receiver_ty {
+            ResolvedType::Array(_) => BUILTIN_ARRAY,
+            ResolvedType::String => BUILTIN_STRING,
+            ResolvedType::Map(_, _) => BUILTIN_MAP,
+            _ => return None,
+        };
+        if builtin_method(kind, method).is_none() {
+            for arg in args {
+                self.infer_expr_type(arg);
+            }
+            self.errors.push(TypeError::new(
+                format!("'{}' has no method '{}'", receiver_ty.display_name(), method),
+                member_span,
+            ).with_hint(format!("its methods are: {}", builtin_method_names(kind).join(", "))));
+            return Some(ResolvedType::Error);
+        }
+        let ret = match (receiver_ty, method) {
+            (ResolvedType::Array(elem), "push") => {
+                // Same rule as `a[i] = x`: the array must be a mutable place.
+                if !Self::is_place(receiver) {
+                    self.errors.push(TypeError::new(
+                        format!("cannot call 'push' on a temporary value of type '{}'", receiver_ty.display_name()),
+                        member_span,
+                    ));
+                } else {
+                    let before = self.errors.len();
+                    self.check_assignable(receiver);
+                    for err in self.errors.iter_mut().skip(before) {
+                        if let Some(rest) = err.message.strip_prefix("cannot assign to ") {
+                            err.message = format!("cannot call 'push' on {}", rest);
+                        } else if err.message.starts_with("cannot assign through 'self'") {
+                            err.message = err.message.replacen("cannot assign through 'self'", "cannot call 'push' on a field of 'self'", 1);
+                        }
+                    }
+                }
+                let params = [(**elem).clone()];
+                self.check_args(&params, args, call_span);
+                ResolvedType::Void
+            }
+            _ => {
+                // len
+                self.check_args(&[], args, call_span);
+                ResolvedType::Int
+            }
+        };
+        self.record(SiteKind::Call, *call_span, Resolution::MethodCall { type_name: kind.to_string() });
+        Some(ret)
     }
 
     /// Check call arguments against parameter types.
@@ -2377,6 +2450,12 @@ impl TypeChecker {
             Expr::MethodCall(receiver, type_name, method, args, span) => {
                 // Already lowered (the checker ran twice); re-check against the method.
                 self.infer_expr_type(receiver);
+                if builtin_method(type_name, method).is_some() {
+                    for arg in args {
+                        self.infer_expr_type(arg);
+                    }
+                    return if method == "push" { ResolvedType::Void } else { ResolvedType::Int };
+                }
                 match self.lookup_method(type_name, method).cloned() {
                     Some(info) => {
                         self.check_args(&info.params, args, span);
@@ -2436,6 +2515,21 @@ impl TypeChecker {
                     }
                 }
                 let obj_ty = self.infer_expr_type(obj);
+                let builtin_kind = match self.resolve_type(&obj_ty) {
+                    ResolvedType::Array(_) => Some(BUILTIN_ARRAY),
+                    ResolvedType::String => Some(BUILTIN_STRING),
+                    ResolvedType::Map(_, _) => Some(BUILTIN_MAP),
+                    _ => None,
+                };
+                if let Some(kind) = builtin_kind {
+                    if builtin_method(kind, field).is_some() {
+                        self.errors.push(TypeError::new(
+                            format!("'{}' is a method of '{}'; call it with parentheses", field, obj_ty.display_name()),
+                            span,
+                        ));
+                        return ResolvedType::Error;
+                    }
+                }
                 if let ResolvedType::Struct(name) = &obj_ty {
                     let has_field = self.symbols.lookup_struct(name).map(|s| s.fields.contains_key(field)).unwrap_or(false);
                     if !has_field && self.lookup_method(name, field).is_some() {
