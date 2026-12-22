@@ -197,6 +197,61 @@ if names.len() > 1 { println(names[1]); }
 
 Example: `reox-lang/tests/spec/method_syntax.rx`.
 
+### Function types
+
+A function is a value. Its type is written `fn(int, string) -> bool`;
+without `->` the function returns nothing: `fn()`.
+
+```reox
+fn twice(x: int) -> int { return x * 2; }
+fn apply(f: fn(int) -> int, v: int) -> int { return f(v); }
+
+let f = twice;                                   // a named function
+let g = action(x: int) -> int { return x + 1; }; // written in place
+let n = apply(f, 5) + apply(g, 5);
+
+struct Button { label: string, on_click: fn() }
+let b = Button { label: "OK", on_click: action { println("clicked"); } };
+b.on_click();
+```
+
+- **Two ways to make one**: the name of a function, or an `action`.
+  `action(params) -> Type { body }`; `action { body }` takes no parameters
+  and returns nothing.
+- **A function value can go anywhere a value can**: a variable, a parameter,
+  a result, a struct field, an array element. Call it with `(...)`.
+- **The types must match exactly.** `fn(int) -> int` does not accept a
+  `fn(i32) -> int`; there is no conversion between function types.
+- **An action does not capture.** Its body may use its own parameters and
+  locals and global declarations (functions, constants). Using a variable or
+  `self` from the function around it is a compile error:
+  `an action cannot use 'k' from the function around it`. Capturing closures
+  are a separate, later feature.
+- **Not supported yet**: an optional function type (`fn()?`), a `throws`
+  function as a value, a generic function as a value, and a method as a
+  value. Each is a compile error.
+
+In the generated C a function value is a plain C function pointer, and an
+`action` is a `static` C function. Nothing is allocated and nothing is
+reference counted.
+
+**Functions and C.** A function type can appear in an `extern fn`
+signature, in both directions, so REOX code can hand C a callback and take
+one back:
+
+```reox
+extern fn c_each(count: int, cb: fn(int) -> int) -> int;
+
+let sum = c_each(4, action(x: int) -> int { return x * x; });
+```
+
+C calls the function with C types, so a function type in an `extern fn`
+signature may only take and return numbers and `bool` (or return nothing).
+A string, array, struct or another function type there is a compile error.
+The same rule decides whether an `extern fn` itself can be used as a value.
+
+Example: `reox-lang/tests/spec/function_types.rx`.
+
 ### Generics
 
 ```reox

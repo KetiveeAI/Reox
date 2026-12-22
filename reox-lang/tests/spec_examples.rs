@@ -190,6 +190,12 @@ fn numeric_casts_example_runs() {
 /// with success, its stdout and its stderr; None when gcc or the runtime
 /// library is unavailable.
 fn run_source_in_c(name: &str, source: &str) -> Option<(bool, String, String)> {
+    run_source_in_c_with(name, source, None)
+}
+
+/// Like `run_source_in_c`, linking the C file `helper_c` with the program
+/// (the C side of its `extern fn` declarations).
+fn run_source_in_c_with(name: &str, source: &str, helper_c: Option<&str>) -> Option<(bool, String, String)> {
     if !have_gcc() {
         eprintln!("gcc not found, skipping the C build of {}", name);
         return None;
@@ -211,7 +217,13 @@ fn run_source_in_c(name: &str, source: &str) -> Option<(bool, String, String)> {
     std::fs::write(&c_path, &c_code).expect("write C");
     let mut gcc = Command::new("gcc");
     gcc.args(["-std=gnu11", "-w", "-I"]).arg(crate_root().join("runtime"))
-        .arg("-o").arg(&exe).arg(&c_path).arg(&lib).arg("-lm");
+        .arg("-o").arg(&exe).arg(&c_path);
+    if let Some(helper) = helper_c {
+        let helper_path = dir.join(format!("{}_helper.c", name));
+        std::fs::write(&helper_path, helper).expect("write C helper");
+        gcc.arg(&helper_path);
+    }
+    gcc.arg(&lib).arg("-lm");
     for flag in sdl_libs() {
         gcc.arg(flag);
     }
@@ -352,6 +364,112 @@ fn a_wrong_method_call_is_an_error() {
          "the type of the value before '.len' is not known"),
         ("m_void", "fn main() { let mut a: [int] = [1]; let n: int = a.push(2); }\n",
          "expected 'int', found 'void'"),
+    ];
+    for (name, source, expected) in cases {
+        let msg = compile_error(name, source);
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+#[test]
+fn function_types_example_runs() {
+    run_in_interpreter("function_types.rx");
+    if let Some(out) = run_in_c("function_types.rx") {
+        assert_eq!(out, "8\n10\n4\nhi!\n42\n6\n13\nhello\nran\n40\n11\n12\n");
+    }
+}
+
+/// REOX functions handed to C as callbacks, and C functions taken back as
+/// values, across a real C translation unit.
+#[test]
+fn functions_cross_the_c_boundary_as_plain_pointers() {
+    let source = "\
+extern fn c_each(count: int, cb: fn(int) -> int) -> int;
+extern fn c_pick(which: int) -> fn(int) -> int;
+extern fn c_notify(cb: fn());
+extern fn c_scale(v: float, f: fn(float) -> float) -> float;
+extern fn c_neg(v: int) -> int;
+
+fn square(x: int) -> int { return x * x; }
+fn half(v: float) -> float { return v / 2.0; }
+fn ping() { println(\"ping\"); }
+
+fn main() {
+    println(c_each(4, square));
+    println(c_each(3, action(x: int) -> int { return x + 100; }));
+    let f = c_pick(1);
+    println(f(7));
+    println(c_pick(2)(7));
+    c_notify(ping);
+    c_notify(action { println(\"inline\"); });
+    println(c_scale(9.0, half));
+    let n = c_neg;
+    println(n(5));
+    println(c_each(2, c_neg));
+}
+";
+    let helper = "\
+#include <stdint.h>
+int64_t c_each(int64_t count, int64_t (*cb)(int64_t)) {
+    int64_t s = 0;
+    for (int64_t i = 1; i <= count; i++) s += cb(i);
+    return s;
+}
+static int64_t add1(int64_t v) { return v + 1; }
+static int64_t dbl(int64_t v) { return v * 2; }
+int64_t (*c_pick(int64_t which))(int64_t) { return which == 1 ? add1 : dbl; }
+void c_notify(void (*cb)(void)) { cb(); }
+double c_scale(double v, double (*f)(double)) { return f(v); }
+int64_t c_neg(int64_t v) { return -v; }
+";
+    if let Some((ok, out, err)) = run_source_in_c_with("fn_c_boundary", source, Some(helper)) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "30\n306\n8\n14\nping\ninline\n4.5\n-5\n-3\n");
+    }
+}
+
+#[test]
+fn an_action_that_captures_is_an_error() {
+    let cases = [
+        ("cap_local", "fn main() { let k: int = 10; let f = action(x: int) -> int { return x + k; }; }\n",
+         "an action cannot use 'k' from the function around it"),
+        ("cap_param", "fn outer(k: int) -> fn(int) -> int { return action(x: int) -> int { return x + k; }; }\nfn main() { }\n",
+         "an action cannot use 'k' from the function around it"),
+        ("cap_self", "struct C { n: int }\nextension C { fn get() -> fn() -> int { return action() -> int { return self.n; }; } }\nfn main() { }\n",
+         "an action cannot use 'self' from the method around it"),
+        ("cap_nested", "fn main() { let f = action(x: int) -> int { let g = action(y: int) -> int { return y + x; }; return g(1); }; }\n",
+         "an action cannot use 'x' from the function around it"),
+    ];
+    for (name, source, expected) in cases {
+        let msg = compile_error(name, source);
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+        assert!(!msg.contains("<error>"), "{}: one mistake should be one error: {}", name, msg);
+    }
+}
+
+#[test]
+fn a_wrong_use_of_a_function_value_is_an_error() {
+    let cases = [
+        ("fn_mismatch", "fn one(x: int) -> int { return x; }\nfn main() { let f: fn(string) -> int = one; }\n",
+         "expected 'fn(string) -> int', found 'fn(int) -> int'"),
+        ("fn_arg", "fn one(x: int) -> int { return x; }\nfn main() { let f = one; println(f(\"a\")); }\n",
+         "argument 1 type mismatch: expected 'int', found 'string'"),
+        ("fn_count", "fn one(x: int) -> int { return x; }\nfn main() { let f = one; println(f(1, 2)); }\n",
+         "expected 1 arguments, found 2"),
+        ("fn_return", "fn main() { let f = action(x: int) -> int { return \"s\"; }; }\n",
+         "return type mismatch: expected 'int', found 'string'"),
+        ("fn_throws", "fn risky() throws -> int { return 1; }\nfn main() { let f = risky; }\n",
+         "'risky' throws and cannot be used as a value"),
+        ("fn_optional", "fn main() { let f: fn()? = nil; }\n",
+         "is not supported yet"),
+        ("fn_not_callable", "fn main() { let n: int = 3; n(1); }\n",
+         "'int' is not callable"),
+        ("fn_extern_string", "extern fn set_cb(cb: fn(string));\nfn main() { }\n",
+         "function type 'fn(string) -> void' cannot be used in the signature of extern fn 'set_cb'"),
+        ("fn_extern_value", "extern fn c_name(id: int) -> string;\nfn main() { let f = c_name; }\n",
+         "extern fn 'c_name' cannot be used as a value"),
+        ("fn_dup_param", "fn main() { let f = action(x: int, x: int) { }; }\n",
+         "'x' already defined"),
     ];
     for (name, source, expected) in cases {
         let msg = compile_error(name, source);

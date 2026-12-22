@@ -404,7 +404,10 @@ impl CodeGen {
             CType::Function(params, ret) => {
                 let ret_c = self.c_name(ret);
                 let params_c: Vec<String> = params.iter().map(|p| self.c_name(p)).collect();
-                format!("{}(*)({})", ret_c, if params_c.is_empty() { "void".to_string() } else { params_c.join(", ") })
+                // A C function pointer. `__typeof__` makes the pointer type
+                // usable wherever a type name is: `T name`, a struct field,
+                // a parameter, `sizeof(T)`.
+                format!("__typeof__({}(*)({}))", ret_c, if params_c.is_empty() { "void".to_string() } else { params_c.join(", ") })
             }
             CType::Tuple(n) => format!("rx_tuple{}", n),
             CType::Unknown => "__auto_type".into(),
@@ -2960,6 +2963,25 @@ impl CodeGen {
                 Ok(false)
             }
             Expr::Call(callee, args, span) => {
+                // A call through a function value: a local, a field, an
+                // element, or the result of another call. Arguments are
+                // passed and the result is owned exactly as for a named
+                // function with the same signature.
+                let through_value = match callee.as_ref() {
+                    Expr::Identifier(name, _) => self.lookup_local(name).is_some() || self.lookup_plain(name).is_some()
+                        || (self.globals.contains_key(name) && !self.is_user_fn(name)),
+                    _ => true,
+                };
+                if through_value {
+                    if let CType::Function(params, ret) = self.infer_type(callee) {
+                        self.emit("(");
+                        self.gen_expr_borrowed(callee, None)?;
+                        self.emit(")(");
+                        self.gen_args(args, &params)?;
+                        self.emit(")");
+                        return Ok(self.needs_release(&ret));
+                    }
+                }
                 if let Expr::Identifier(name, _) = callee.as_ref() {
                     // UI widget constructors and theme colors
                     if let Some(owned) = self.gen_ui_call(name, args)? {

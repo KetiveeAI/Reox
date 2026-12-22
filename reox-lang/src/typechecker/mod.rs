@@ -183,6 +183,15 @@ pub struct TypeChecker {
     current_fn_name: String,
     /// Nesting depth of `try { }` blocks around the current statement.
     try_depth: usize,
+    /// One entry per `action` body being checked: the index of the action's
+    /// own scope. A local declared in a scope below it (but above the
+    /// global scope) belongs to the enclosing function.
+    action_floors: Vec<usize>,
+    /// Set while the callee of a direct call `name(args)` is inferred, so a
+    /// function name there is a call and not a use as a value.
+    callee_position: bool,
+    /// Functions declared `extern fn`.
+    extern_fns: HashSet<String>,
     /// Set while checking the operand of a `try` expression so the call
     /// inside it is allowed to throw.
     in_try_expr: bool,
@@ -232,6 +241,9 @@ impl TypeChecker {
             current_fn_throws: false,
             current_fn_name: String::new(),
             try_depth: 0,
+            action_floors: Vec::new(),
+            callee_position: false,
+            extern_fns: HashSet::new(),
             in_try_expr: false,
         }
     }
@@ -450,7 +462,17 @@ impl TypeChecker {
                 ResolvedType::Error
             }
             Type::Array(inner) => ResolvedType::Array(Box::new(self.resolve_parser_type(inner, span))),
-            Type::Optional(inner) => ResolvedType::Optional(Box::new(self.resolve_parser_type(inner, span))),
+            Type::Optional(inner) => {
+                let inner = self.resolve_parser_type(inner, span);
+                if matches!(self.resolve_type(&inner), ResolvedType::Function { .. }) {
+                    self.errors.push(TypeError::new(
+                        format!("an optional of the function type '{}' is not supported yet", inner.display_name()),
+                        span,
+                    ));
+                    return ResolvedType::Error;
+                }
+                ResolvedType::Optional(Box::new(inner))
+            }
             Type::Function(params, ret) => ResolvedType::Function {
                 params: params.iter().map(|p| self.resolve_parser_type(p, span)).collect(),
                 ret: Box::new(self.resolve_parser_type(ret, span)),
@@ -1316,6 +1338,35 @@ impl TypeChecker {
         Some(ret)
     }
 
+    /// Whether a function type uses only types C and REOX pass the same
+    /// way: numbers, bool, and nothing for the result.
+    fn is_c_plain_function(&self, ty: &ResolvedType) -> bool {
+        let plain = |t: &ResolvedType| {
+            let t = self.resolve_type(t);
+            t.is_integer() || matches!(t, ResolvedType::Float | ResolvedType::Bool)
+        };
+        match ty {
+            ResolvedType::Function { params, ret } => {
+                params.iter().all(plain) && (plain(ret) || self.resolve_type(ret) == ResolvedType::Void)
+            }
+            _ => false,
+        }
+    }
+
+    /// Why the function `name` cannot be used as a value, if it cannot.
+    fn function_value_error(&self, name: &str, ty: &ResolvedType) -> Option<String> {
+        if self.throwing_fns.contains(name) {
+            return Some(format!("'{}' throws and cannot be used as a value; call it with 'try'", name));
+        }
+        if self.extern_fns.contains(name) && !self.is_c_plain_function(ty) {
+            return Some(format!(
+                "extern fn '{}' cannot be used as a value: only C functions that take and return numbers and bool can",
+                name
+            ));
+        }
+        None
+    }
+
     /// Check call arguments against parameter types.
     fn check_args(&mut self, params: &[ResolvedType], args: &[Expr], span: &Span) {
         if args.len() != params.len() {
@@ -1927,6 +1978,22 @@ impl TypeChecker {
             .map(|t| self.resolve_parser_type(t, &e.span))
             .unwrap_or(ResolvedType::Void);
 
+        // A function handed to C is called with the C calling convention
+        // and C types. Strings, arrays and structs are different objects on
+        // the REOX side, so a callback may only use numbers and bool.
+        for ty in params.iter().chain(std::iter::once(&ret)) {
+            let resolved = self.resolve_type(ty);
+            if let ResolvedType::Function { .. } = &resolved {
+                if !self.is_c_plain_function(&resolved) {
+                    self.errors.push(TypeError::new(
+                        format!("function type '{}' cannot be used in the signature of extern fn '{}'", ty.display_name(), e.name),
+                        &e.span,
+                    ).with_hint("a function passed to C may only take and return numbers and bool".to_string()));
+                }
+            }
+        }
+        self.extern_fns.insert(e.name.clone());
+
         let fn_type = ResolvedType::Function {
             params,
             ret: Box::new(ret),
@@ -2317,9 +2384,27 @@ impl TypeChecker {
         match expr {
             Expr::Literal(lit) => self.infer_literal_type(lit),
             Expr::Identifier(name, span) => {
-                if let Some(sym) = self.symbols.lookup(name) {
+                let as_callee = std::mem::take(&mut self.callee_position);
+                if let Some((scope, sym)) = self.symbols.lookup_with_scope(name) {
                     let ty = sym.ty.clone();
+                    let kind = sym.kind.clone();
                     self.check_visible(name, span);
+                    if let Some(floor) = self.action_floors.last() {
+                        if scope >= 1 && scope < *floor && matches!(kind, SymbolKind::Variable | SymbolKind::Parameter) {
+                            self.errors.push(TypeError::new(
+                                format!("an action cannot use '{}' from the function around it", name),
+                                span,
+                            ).with_hint("actions do not capture variables yet; pass the value as a parameter of the action".to_string()));
+                            // Keep the variable's type so one mistake is one error.
+                            return ty;
+                        }
+                    }
+                    if kind == SymbolKind::Function && !as_callee {
+                        if let Some(err) = self.function_value_error(name, &ty) {
+                            self.errors.push(TypeError::new(err, span));
+                            return ResolvedType::Error;
+                        }
+                    }
                     ty
                 } else if let Some((variant, case)) = self.resolve_bare_case(name, span) {
                     self.check_visible(&variant.name, span);
@@ -2425,7 +2510,9 @@ impl TypeChecker {
                         return ty;
                     }
                 }
+                self.callee_position = matches!(callee.as_ref(), Expr::Identifier(_, _));
                 let callee_ty = self.infer_expr_type(callee);
+                self.callee_position = false;
                 self.check_call(&callee_ty, args, span)
             }
             Expr::Try(inner, span) => {
@@ -2472,6 +2559,13 @@ impl TypeChecker {
             }
             Expr::SelfRef(span) => match &self.current_self {
                 Some(ctx) => ResolvedType::Struct(ctx.type_name.clone()),
+                None if !self.action_floors.is_empty() => {
+                    self.errors.push(TypeError::new(
+                        "an action cannot use 'self' from the method around it",
+                        span,
+                    ).with_hint("actions do not capture variables yet; pass the value as a parameter of the action".to_string()));
+                    ResolvedType::Error
+                }
                 None => {
                     self.errors.push(TypeError::new(
                         "'self' is only available inside a method body",
@@ -2739,9 +2833,34 @@ impl TypeChecker {
                 let ret = return_type.as_ref()
                     .map(|t| self.resolve_parser_type(t, span))
                     .unwrap_or(ResolvedType::Void);
+                // The body is a function of its own: its parameters and
+                // locals, global declarations, and nothing from the function
+                // around it (no captures).
+                self.action_floors.push(self.symbols.depth());
                 self.symbols.push_scope();
+                for (param, ty) in params.iter().zip(param_types.iter()) {
+                    if let Err(msg) = self.symbols.define(Symbol {
+                        name: param.name.clone(),
+                        ty: ty.clone(),
+                        mutable: false,
+                        kind: SymbolKind::Parameter,
+                    }) {
+                        self.errors.push(TypeError::new(msg, &param.span));
+                    }
+                }
+                let saved_return = self.current_return_type.replace(ret.clone());
+                let saved_throws = std::mem::replace(&mut self.current_fn_throws, false);
+                let saved_name = std::mem::replace(&mut self.current_fn_name, "action".to_string());
+                let saved_try = std::mem::replace(&mut self.try_depth, 0);
+                let saved_self = self.current_self.take();
                 self.check_block(body);
+                self.current_self = saved_self;
+                self.try_depth = saved_try;
+                self.current_fn_name = saved_name;
+                self.current_fn_throws = saved_throws;
+                self.current_return_type = saved_return;
                 self.symbols.pop_scope();
+                self.action_floors.pop();
                 ResolvedType::Function {
                     params: param_types,
                     ret: Box::new(ret),
