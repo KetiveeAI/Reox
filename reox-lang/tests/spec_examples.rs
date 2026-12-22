@@ -298,6 +298,68 @@ fn as_is_still_usable_as_a_name() {
 }
 
 #[test]
+fn method_syntax_example_runs() {
+    run_in_interpreter("method_syntax.rx");
+    if let Some(out) = run_in_c("method_syntax.rx") {
+        assert_eq!(out, "3\n3\n6\n5\n3\n3\n2\n3\n2\n0\n2\nthree\n");
+    }
+}
+
+#[test]
+fn a_method_does_not_depend_on_a_user_function_of_the_same_name() {
+    let source = "fn len(x: int) -> int { return 99; }\n\
+                  fn main() {\n    let a: [int] = [1, 2];\n    println(a.len());\n    println(len(5));\n}\n";
+    if let Some((ok, out, err)) = run_source_in_c("method_shadow", source) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "2\n99\n");
+    }
+}
+
+#[test]
+fn push_needs_a_mutable_place() {
+    let cases = [
+        ("push_let", "fn main() { let a: [int] = [1]; a.push(2); }\n",
+         "cannot call 'push' on immutable variable 'a'; declare it with 'let mut'"),
+        ("push_param", "fn f(a: [int]) { a.push(2); }\nfn main() { }\n",
+         "cannot call 'push' on parameter 'a'"),
+        ("push_temp", "fn main() { [1, 2].push(3); }\n",
+         "cannot call 'push' on a temporary value of type '[int]'"),
+    ];
+    for (name, source, expected) in cases {
+        let msg = compile_error(name, source);
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+#[test]
+fn a_wrong_method_call_is_an_error() {
+    let cases = [
+        ("m_type", "fn main() { let mut a: [int] = [1]; a.push(\"x\"); }\n",
+         "argument 1 type mismatch: expected 'int', found 'string'"),
+        ("m_count", "fn main() { let a: [int] = [1]; println(a.len(1)); }\n",
+         "expected 0 arguments, found 1"),
+        ("m_unknown", "fn main() { let mut a: [int] = [1]; a.pop(); }\n",
+         "'[int]' has no method 'pop'"),
+        ("m_string_push", "fn main() { let mut s: string = \"x\"; s.push(\"y\"); }\n",
+         "'string' has no method 'push'"),
+        ("m_no_parens", "fn main() { let s: string = \"x\"; println(s.len); }\n",
+         "'len' is a method of 'string'; call it with parentheses"),
+        ("m_int", "fn main() { let n: int = 4; println(n.len()); }\n",
+         "cannot access field 'len' on 'int'"),
+        ("m_optional", "fn main() { let a: [int]? = nil; println(a.len()); }\n",
+         "on optional '[int]?'"),
+        ("m_untyped", "fn main() { let p = str_split(\"a,b\", \",\"); println(p.len()); }\n",
+         "the type of the value before '.len' is not known"),
+        ("m_void", "fn main() { let mut a: [int] = [1]; let n: int = a.push(2); }\n",
+         "expected 'int', found 'void'"),
+    ];
+    for (name, source, expected) in cases {
+        let msg = compile_error(name, source);
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+#[test]
 fn spec_example_sources_are_in_the_corpus_directory() {
     assert!(Path::new(&crate_root().join("tests/spec/shapes.rx")).is_file());
 }

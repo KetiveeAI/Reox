@@ -1,0 +1,65 @@
+// reox-spec.md, "Methods on arrays, strings and maps": `a.len()` and
+// `a.push(x)` are the free functions `len(a)` and `push(a, x)` written as
+// methods. `push` needs a `let mut` array, like `a[i] = x`.
+
+struct Basket {
+    items: [string],
+    total: int
+}
+
+extension Basket {
+    mut fn add(name: string) {
+        self.items.push(name);
+        self.total = self.total + 1;
+    }
+
+    fn count() -> int {
+        return self.items.len();
+    }
+}
+
+typealias Scores = [int];
+
+fn sum(values: [int]) -> int {
+    let mut total: int = 0;
+    let mut i: int = 0;
+    while i < values.len() {
+        total = total + values[i];
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() {
+    let mut a: [int] = [1, 2];
+    a.push(3);
+    println(a.len());
+    println(len(a));
+    println(sum(a));
+
+    let s: string = "hello";
+    println(s.len());
+    println("ab".len() + 1);
+
+    let mut b = Basket { items: ["tea"], total: 1 };
+    b.add("milk");
+    b.items.push("rice");
+    println(b.count());
+    println(b.total);
+
+    let mut grid: [[int]] = [[1], [2, 3]];
+    grid[1].push(4);
+    println(grid[1].len());
+    println(grid.len());
+
+    let ages: [string: int] = map_new();
+    println(ages.len());
+
+    let mut scores: Scores = [7];
+    scores.push(8);
+    println(scores.len());
+
+    if a.len() as u8 == 3 as u8 {
+        println("three");
+    }
+}

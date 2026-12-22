@@ -289,7 +289,39 @@ pub enum Expr {
     /// Statically dispatched method call, produced by the type checker from
     /// `receiver.method(args)`: (receiver, type name, method name, args, span).
     /// Codegen emits `TypeName_method(&receiver, args)`.
+    ///
+    /// For the methods the compiler knows on arrays, strings and maps the
+    /// type name is one of the `BUILTIN_*` receiver names below, and the
+    /// call maps to a runtime function (see `builtin_method`).
     MethodCall(Box<Expr>, String, String, Vec<Expr>, Span),
+}
+
+/// Receiver names of compiler-known methods. None of them is a valid
+/// identifier, so no user type can have the same name.
+pub const BUILTIN_ARRAY: &str = "[]";
+pub const BUILTIN_STRING: &str = "string";
+pub const BUILTIN_MAP: &str = "[:]";
+
+/// Every compiler-known method: (receiver, method, free function it maps to).
+/// `a.len()` is `len(a)` and `a.push(x)` is `push(a, x)`: the receiver
+/// becomes the first argument. No method does anything its free function
+/// does not.
+pub const BUILTIN_METHODS: &[(&str, &str, &str)] = &[
+    (BUILTIN_ARRAY, "len", "len"),
+    (BUILTIN_ARRAY, "push", "push"),
+    (BUILTIN_STRING, "len", "len"),
+    (BUILTIN_MAP, "len", "len"),
+];
+
+/// The free function a compiler-known method maps to, or `None` when
+/// `receiver` is a user type or has no such method.
+pub fn builtin_method(receiver: &str, method: &str) -> Option<&'static str> {
+    BUILTIN_METHODS.iter().find(|(r, m, _)| *r == receiver && *m == method).map(|(_, _, f)| *f)
+}
+
+/// Names of the compiler-known methods of `receiver`, for diagnostics.
+pub fn builtin_method_names(receiver: &str) -> Vec<&'static str> {
+    BUILTIN_METHODS.iter().filter(|(r, _, _)| *r == receiver).map(|(_, m, _)| *m).collect()
 }
 
 impl Expr {

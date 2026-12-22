@@ -21,7 +21,7 @@ use crate::parser::{
     ReturnStmt, IfStmt, WhileStmt, ForStmt, GuardStmt, DeferStmt,
     TryCatchStmt, ThrowStmt,
     VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl, PanelDecl,
-    ConstDecl, TypealiasDecl, Pattern, MatchArm,
+    ConstDecl, TypealiasDecl, Pattern, MatchArm, builtin_method,
 };
 use crate::cli::Target;
 use crate::lexer::Span;
@@ -2482,8 +2482,14 @@ impl CodeGen {
             Expr::Match(_, arms, _) => arms.first().map(|a| self.infer_type(&a.body)).unwrap_or(CType::Unknown),
             Expr::Typed(_, ty, _) => self.ctype(ty),
             Expr::SelfRef(_) => self.current_self.clone().unwrap_or(CType::Unknown),
-            Expr::MethodCall(_, type_name, method, _, _) => self.fns.get(&Self::mangle_method(type_name, method))
-                .map(|sig| sig.ret.clone()).unwrap_or(CType::Unknown),
+            Expr::MethodCall(receiver, type_name, method, args, _) => match builtin_method(type_name, method) {
+                Some(function) => {
+                    let all = Self::builtin_method_args(receiver, args);
+                    self.builtin_return_type(function, &all).unwrap_or(CType::Unknown)
+                }
+                None => self.fns.get(&Self::mangle_method(type_name, method))
+                    .map(|sig| sig.ret.clone()).unwrap_or(CType::Unknown),
+            },
             Expr::Block(block, _) => match block.statements.last() {
                 Some(Stmt::Expr(e)) => self.infer_type(e),
                 _ => CType::Void,
@@ -3719,7 +3725,25 @@ impl CodeGen {
     /// `TypeName_method(&receiver, args)`. `self` and ref struct receivers are
     /// already pointers; a value receiver that is not a place is parked in a
     /// temporary so its address can be taken.
+    /// Arguments of the free function a compiler-known method maps to: the
+    /// receiver first, then the method's own arguments.
+    fn builtin_method_args(receiver: &Expr, args: &[Expr]) -> Vec<Expr> {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(receiver.clone());
+        all.extend(args.iter().cloned());
+        all
+    }
+
     fn gen_method_call(&mut self, receiver: &Expr, type_name: &str, method: &str, args: &[Expr], span: Span) -> Result<bool, CodegenError> {
+        if let Some(function) = builtin_method(type_name, method) {
+            // `a.len()` is `len(a)`: emitted by the same code as the free
+            // function, whatever the program itself names `len`.
+            let all = Self::builtin_method_args(receiver, args);
+            return match self.gen_builtin_call(function, &all, None, span)? {
+                Some(owned) => Ok(owned),
+                None => Err(CodegenError::new(format!("method '{}' has no runtime function '{}'", method, function), span)),
+            };
+        }
         let callee = Self::mangle_method(type_name, method);
         let sig = match self.fns.get(&callee) {
             Some(sig) => sig.clone(),
