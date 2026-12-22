@@ -382,7 +382,7 @@ fn function_types_example_runs() {
 /// REOX functions handed to C as callbacks, and C functions taken back as
 /// values, across a real C translation unit.
 #[test]
-fn functions_cross_the_c_boundary_as_plain_pointers() {
+fn functions_cross_the_c_boundary_as_code_pointers() {
     let source = "\
 extern fn c_each(count: int, cb: fn(int) -> int) -> int;
 extern fn c_pick(which: int) -> fn(int) -> int;
@@ -429,22 +429,175 @@ int64_t c_neg(int64_t v) { return -v; }
 }
 
 #[test]
-fn an_action_that_captures_is_an_error() {
+fn closures_example_runs() {
+    run_in_interpreter("closures.rx");
+    if let Some(out) = run_in_c("closures.rx") {
+        assert_eq!(out, "6\n15\n5\nhello reox!\n1\n100\n109\n7\nsaved!\n12\n4\n9\nopt\n");
+    }
+}
+
+#[test]
+fn a_captured_reference_is_shared_and_a_weak_one_stays_weak() {
+    let source = "\
+ref struct Counter {
+    n: int
+    mut fn bump() { self.n = self.n + 1; }
+}
+ref struct Model {
+    count: int,
+    label: string
+    fn reader() -> fn() -> int { return action() -> int { return count; }; }
+}
+fn peeker() -> fn() -> int {
+    let m = Model { count: 7, label: \"m\" };
+    weak let w = m;
+    let peek = action() -> int {
+        if let alive = w { return alive.count; }
+        return -1;
+    };
+    println(peek());
+    return peek;
+}
+fn main() {
+    let mut c = Counter { n: 0 };
+    let tick = action() { c.bump(); };
+    tick();
+    tick();
+    println(c.n);
+    let mut m = Model { count: 1, label: \"m\" };
+    let read = m.reader();
+    m.count = 5;
+    println(read());
+    println(peeker()());
+}
+";
+    if let Some((ok, out, err)) = run_source_in_c("closure_refs", source) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "2\n5\n7\n-1\n");
+    }
+}
+
+#[test]
+fn only_a_function_that_captures_nothing_is_given_to_c() {
+    let helper = "\
+#include <stdint.h>
+int64_t c_sum(int64_t n, int64_t (*cb)(int64_t)) { int64_t s = 0; for (int64_t i = 1; i <= n; i++) s += cb(i); return s; }
+static int64_t neg(int64_t v) { return -v; }
+int64_t (*c_neg(void))(int64_t) { return neg; }
+";
+    let source = "\
+extern fn c_sum(n: int, cb: fn(int) -> int) -> int;
+extern fn c_neg() -> fn(int) -> int;
+fn square(x: int) -> int { return x * x; }
+fn main() {
+    let k: int = 10;
+    // A pointer from C is a function value like any other: it can be
+    // captured, stored and called.
+    let neg = c_neg();
+    let both = action(x: int) -> int { return neg(x) + k; };
+    println(both(3));
+    let fs: [fn(int) -> int] = [neg, square, both];
+    println(fs[0](1) + fs[1](2) + fs[2](3));
+    // Named functions, actions that capture nothing and pointers C
+    // returned go to C as bare code pointers.
+    println(c_sum(3, square));
+    println(c_sum(3, action(x: int) -> int { return x + 1; }));
+    println(c_sum(3, neg));
+    let plain = action(x: int) -> int { return x * 2; };
+    println(c_sum(3, plain));
+}
+";
+    if let Some((ok, out, err)) = run_source_in_c_with("closure_c", source, Some(helper)) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "7\n10\n14\n9\n-6\n12\n");
+    }
+
+    let prelude = "extern fn c_sum(n: int, cb: fn(int) -> int) -> int;\nfn square(x: int) -> int { return x * x; }\n";
     let cases = [
-        ("cap_local", "fn main() { let k: int = 10; let f = action(x: int) -> int { return x + k; }; }\n",
-         "an action cannot use 'k' from the function around it"),
-        ("cap_param", "fn outer(k: int) -> fn(int) -> int { return action(x: int) -> int { return x + k; }; }\nfn main() { }\n",
-         "an action cannot use 'k' from the function around it"),
-        ("cap_self", "struct C { n: int }\nextension C { fn get() -> fn() -> int { return action() -> int { return self.n; }; } }\nfn main() { }\n",
-         "an action cannot use 'self' from the method around it"),
-        ("cap_nested", "fn main() { let f = action(x: int) -> int { let g = action(y: int) -> int { return y + x; }; return g(1); }; }\n",
-         "an action cannot use 'x' from the function around it"),
+        ("c_capturing", "fn main() { let k: int = 1; c_sum(1, action(x: int) -> int { return x + k; }); }\n",
+         "this action uses 'k' from the function around it and cannot be passed to extern fn 'c_sum'"),
+        ("c_variable", "fn main() { let k: int = 1; let f = action(x: int) -> int { return x + k; }; c_sum(1, f); }\n",
+         "'f' may hold an action that uses variables from around it and cannot be passed to extern fn 'c_sum'"),
+        ("c_parameter", "fn pass(cb: fn(int) -> int) -> int { return c_sum(1, cb); }\nfn main() { }\n",
+         "'cb' may hold an action that uses variables from around it"),
+        ("c_mutable", "fn main() { let mut f = square; c_sum(1, f); }\n",
+         "'f' may hold an action that uses variables from around it"),
+        ("c_element", "fn main() { let fs = [square]; c_sum(1, fs[0]); }\n",
+         "this value may hold an action that uses variables from around it"),
+    ];
+    for (name, body, expected) in cases {
+        let msg = compile_error(name, &format!("{}{}", prelude, body));
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+#[test]
+fn an_action_cannot_change_its_copy_of_a_variable() {
+    let cases = [
+        ("cap_assign", "fn main() { let mut k: int = 1; let f = action() { k = 2; }; }\n",
+         "cannot change 'k' inside an action: the action has its own copy of it"),
+        ("cap_compound", "fn main() { let mut k: int = 1; let f = action() { k += 1; }; }\n",
+         "cannot change 'k' inside an action"),
+        ("cap_param", "fn outer(k: int) { let f = action() { k = 2; }; }\nfn main() { }\n",
+         "cannot change 'k' inside an action"),
+        ("cap_push", "fn main() { let mut items = [1]; let f = action() { items.push(2); }; }\n",
+         "cannot change 'items' inside an action: an action can read an array or map from around it, not change it"),
+        ("cap_field", "struct P { x: int }\nfn main() { let mut p = P { x: 1 }; let f = action() { p.x = 2; }; }\n",
+         "cannot change 'p' inside an action"),
+        ("cap_self", "struct P { x: int  mut fn grow() { let f = action() { self.x = 2; }; } }\nfn main() { }\n",
+         "cannot change 'self' inside an action"),
+        ("cap_nested", "fn main() { let mut k: int = 1; let f = action() { let g = action() { k = 2; }; }; }\n",
+         "cannot change 'k' inside an action"),
+        // A shared object follows the usual rule for its variable.
+        ("cap_immutable_ref", "ref struct C { n: int  mut fn bump() { self.n = self.n + 1; } }\nfn main() { let c = C { n: 0 }; let f = action() { c.bump(); }; }\n",
+         "cannot call mut method 'bump' on immutable variable 'c'"),
     ];
     for (name, source, expected) in cases {
         let msg = compile_error(name, source);
         assert!(msg.contains(expected), "{}: {}", name, msg);
         assert!(!msg.contains("<error>"), "{}: one mistake should be one error: {}", name, msg);
     }
+}
+
+#[test]
+fn an_empty_array_literal_takes_its_element_type_from_its_use() {
+    // An empty `[]` used to be built as an array of integers whatever its
+    // declared type, so strings and objects in it were never retained.
+    let source = "\
+struct Pair { a: string, b: string }
+ref struct Bag { items: [string] }
+fn none() -> [string] { return []; }
+fn count(items: [string]) -> int { return items.len(); }
+fn main() {
+    let mut names: [string] = [];
+    let part: string = \"x\";
+    names.push(part + \"y\");
+    names.push(part + \"z\");
+    println(names[0] + names[1]);
+    let mut pairs: [Pair] = [];
+    pairs.push(Pair { a: part + \"1\", b: part + \"2\" });
+    println(pairs[0].a + pairs[0].b);
+    let mut bag = Bag { items: [] };
+    bag.items.push(part + \"!\");
+    println(bag.items[0]);
+    let mut empty = none();
+    empty.push(part + \"?\");
+    println(empty[0]);
+    println(count([]));
+}
+";
+    if let Some((ok, out, err)) = run_source_in_c("empty_array", source) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "xyxz\nx1x2\nx!\nx?\n0\n");
+    }
+}
+
+#[test]
+fn every_element_of_an_array_literal_is_checked() {
+    let msg = compile_error("arr_mixed", "fn main() { let a = [1, \"two\", 3]; }\n");
+    assert!(msg.contains("array element 2 type mismatch: expected 'int', found 'string'"), "{}", msg);
+    let msg = compile_error("arr_undefined", "fn main() { let a = [1, missing]; }\n");
+    assert!(msg.contains("undefined variable 'missing'"), "{}", msg);
 }
 
 #[test]

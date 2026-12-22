@@ -786,7 +786,7 @@ impl<'a> Indexer<'a> {
                 self.expr(callee, parent);
                 self.block(body, parent);
             }
-            Expr::Action(params, _, body, _) => {
+            Expr::Action(params, _, body, _, _) => {
                 let end = self.brace_end(body.span.start);
                 for p in params {
                     self.param(p, (body.span.start, end), parent);
@@ -855,7 +855,7 @@ impl<'a> Indexer<'a> {
             Expr::Match(..) | Expr::Member(..) | Expr::Index(..) | Expr::OptionalChain(..) => {
                 "<unknown>".to_string()
             }
-            Expr::Action(params, ret, _, _) => {
+            Expr::Action(params, ret, _, _, _) => {
                 let params: Vec<String> = params.iter().map(|p| type_to_string(&p.ty)).collect();
                 let ret = ret.as_ref().map(|t| type_to_string(t)).unwrap_or_else(|| "void".to_string());
                 format!("fn({}) -> {}", params.join(", "), ret)

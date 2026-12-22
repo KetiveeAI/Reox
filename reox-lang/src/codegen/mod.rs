@@ -98,6 +98,9 @@ impl CType {
     fn is_ref(&self) -> bool {
         match self {
             CType::Str | CType::Array(_) | CType::Map(_) | CType::Ref(_) | CType::Error => true,
+            // A function value is an `rx_fn` object: static for a named
+            // function, allocated for an action that captures.
+            CType::Function(_, _) => true,
             CType::Optional(inner) => inner.is_ref(),
             _ => false,
         }
@@ -224,6 +227,11 @@ pub struct CodeGen {
     defer_stack: Vec<Block>,
     closure_counter: usize,
     closure_defs: String,
+    /// Named functions used as values: each gets one static `rx_fn`.
+    fn_values: Vec<String>,
+    /// Static `rx_fn` objects of actions that capture nothing, declared
+    /// ahead of the globals that may refer to them.
+    action_values: Vec<String>,
     expr_depth: usize,
 
     // Declarations
@@ -269,6 +277,8 @@ impl CodeGen {
             defer_stack: Vec::new(),
             closure_counter: 0,
             closure_defs: String::new(),
+            fn_values: Vec::new(),
+            action_values: Vec::new(),
             expr_depth: 0,
             structs: HashMap::new(),
             fns: HashMap::new(),
@@ -401,16 +411,36 @@ impl CodeGen {
                     format!("{}*", self.c_name(inner))
                 }
             }
-            CType::Function(params, ret) => {
-                let ret_c = self.c_name(ret);
-                let params_c: Vec<String> = params.iter().map(|p| self.c_name(p)).collect();
-                // A C function pointer. `__typeof__` makes the pointer type
-                // usable wherever a type name is: `T name`, a struct field,
-                // a parameter, `sizeof(T)`.
-                format!("__typeof__({}(*)({}))", ret_c, if params_c.is_empty() { "void".to_string() } else { params_c.join(", ") })
-            }
+            CType::Function(_, _) => "rx_fn*".into(),
             CType::Tuple(n) => format!("rx_tuple{}", n),
             CType::Unknown => "__auto_type".into(),
+        }
+    }
+
+    /// C type of the code a function value of this signature runs: a pointer
+    /// to `R(P...)`, or to `R(void*, P...)` when the code takes the function
+    /// object that holds its captured values. `__typeof__` makes the pointer
+    /// type usable wherever a type name is.
+    fn c_code_type(&self, params: &[CType], ret: &CType, takes_object: bool) -> String {
+        let mut params_c: Vec<String> = Vec::new();
+        if takes_object {
+            params_c.push("void*".to_string());
+        }
+        params_c.extend(params.iter().map(|p| self.c_name(p)));
+        format!(
+            "__typeof__({}(*)({}))",
+            self.c_name(ret),
+            if params_c.is_empty() { "void".to_string() } else { params_c.join(", ") }
+        )
+    }
+
+    /// C type a value of type `ty` has in the signature of an `extern fn`:
+    /// strings are C strings and functions are bare code pointers.
+    fn c_extern_name(&self, ty: &CType) -> String {
+        match ty {
+            CType::Str => "const char*".to_string(),
+            CType::Function(params, ret) => self.c_code_type(params, ret, false),
+            other => self.c_name(other),
         }
     }
 
@@ -914,6 +944,21 @@ impl CodeGen {
         }
         self.string_literals = literals;
 
+        // Function values: one static object per named function used as a
+        // value, and a declaration of each static action object so that a
+        // global can refer to it before its definition.
+        let fn_values = self.fn_values.clone();
+        for name in &fn_values {
+            self.emit_line(&format!("static rx_fn __rx_fnval_{0} = RX_FN_STATIC({0});", name));
+        }
+        let action_values = self.action_values.clone();
+        for name in &action_values {
+            self.emit_line(&format!("static rx_fn {};", name));
+        }
+        if !fn_values.is_empty() || !action_values.is_empty() {
+            self.emit_line("");
+        }
+
         self.emit(&globals_text);
         if !globals_text.is_empty() {
             self.emit_line("");
@@ -1308,15 +1353,13 @@ impl CodeGen {
         // Strings cross the extern boundary as C strings.
         let ret_type = match e.return_type.as_ref().map(|t| self.ctype(t)) {
             None | Some(CType::Void) => "void".to_string(),
-            Some(CType::Str) => "const char*".to_string(),
-            Some(other) => self.c_name(&other),
+            Some(other) => self.c_extern_name(&other),
         };
 
         let params: Vec<String> = e.params.iter()
             .map(|p| {
                 let ty = self.ctype(&p.ty);
-                let c = if ty == CType::Str { "const char*".to_string() } else { self.c_name(&ty) };
-                format!("{} {}", c, p.name)
+                format!("{} {}", self.c_extern_name(&ty), p.name)
             })
             .collect();
 
@@ -1589,14 +1632,18 @@ impl CodeGen {
             .map(|t| self.type_to_c(t))
             .unwrap_or_else(|| "int64_t".to_string());
 
-        // A type that already carries `const` must not get a second one.
-        let qualifier = if g.mutable || c_type.starts_with("const ") {
+        // A type that already carries `const` must not get a second one. A
+        // reference is a pointer to a counted object: the pointer is the
+        // constant, never the object.
+        let is_ref = g.ty.as_ref().is_some_and(|t| self.ctype(t).is_ref());
+        let qualifier = if g.mutable || is_ref || c_type.starts_with("const ") {
             "static"
         } else {
             "static const"
         };
         self.emit_indent();
-        self.emit(&format!("{} {} {}", qualifier, c_type, g.name));
+        let name = if is_ref && !g.mutable { format!("const {}", g.name) } else { g.name.clone() };
+        self.emit(&format!("{} {} {}", qualifier, c_type, name));
 
         if let Some(init) = &g.init {
             self.emit(" = ");
@@ -1880,7 +1927,7 @@ impl CodeGen {
     fn gen_let(&mut self, l: &LetStmt) -> Result<(), CodegenError> {
         let declared = l.ty.as_ref().map(|t| self.ctype(t));
         let init = match &l.init {
-            Some(init) => Some(self.hoist(init)?),
+            Some(init) => Some(self.hoist_as(init, declared.as_ref())?),
             None => None,
         };
         let inferred = init.as_ref().map(|e| self.infer_type(e));
@@ -1923,7 +1970,7 @@ impl CodeGen {
     fn gen_return(&mut self, r: &ReturnStmt) -> Result<(), CodegenError> {
         let ret_ty = self.fn_ret.clone();
         let value = match &r.value {
-            Some(v) => Some(self.hoist(v)?),
+            Some(v) => Some(self.hoist_as(v, Some(&ret_ty))?),
             None => None,
         };
 
@@ -2204,8 +2251,39 @@ impl CodeGen {
             Expr::Match(s, _, _) => Self::contains_hoistable(s),
             Expr::Typed(inner, _, _) => Self::contains_hoistable(inner),
             Expr::TrailingClosure(c, _, _) => Self::contains_hoistable(c),
-            Expr::Action(_, _, _, _) | Expr::SelfRef(_) | Expr::Block(_, _) => false,
+            Expr::Action(_, _, _, _, _) | Expr::SelfRef(_) | Expr::Block(_, _) => false,
         }
+    }
+
+    /// `hoist` for an expression whose type is known from where it stands
+    /// (a declared `let`, a return, a field, a parameter). An empty array
+    /// literal has no element to take its element type from, so it takes it
+    /// from there: the array must be created with the right element size
+    /// and the right retain and release for its elements.
+    fn hoist_as(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<Expr, CodegenError> {
+        if !Self::contains_hoistable(expr) {
+            return Ok(expr.clone());
+        }
+        self.hoist_inner_as(expr, expected)
+    }
+
+    fn hoist_inner_as(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<Expr, CodegenError> {
+        if let Expr::ArrayLit(elements, span) = expr {
+            if elements.is_empty() {
+                let elem = match expected {
+                    Some(CType::Array(elem)) => Some(elem.as_ref()),
+                    Some(CType::Optional(inner)) => match inner.as_ref() {
+                        CType::Array(elem) => Some(elem.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(elem) = elem {
+                    return self.hoist_array_literal(&[], Some(elem), *span);
+                }
+            }
+        }
+        self.hoist_inner(expr)
     }
 
     fn hoist_inner(&mut self, expr: &Expr) -> Result<Expr, CodegenError> {
@@ -2233,9 +2311,9 @@ impl CodeGen {
                 for e in elements {
                     hoisted.push(self.hoist_inner(e)?);
                 }
-                self.hoist_array_literal(&hoisted, *span)?
+                self.hoist_array_literal(&hoisted, None, *span)?
             }
-            Expr::Literal(_) | Expr::Identifier(_, _) | Expr::Nil(_) | Expr::Action(_, _, _, _)
+            Expr::Literal(_) | Expr::Identifier(_, _) | Expr::Nil(_) | Expr::Action(_, _, _, _, _)
             | Expr::SelfRef(_) | Expr::Block(_, _) => expr.clone(),
             Expr::Typed(inner, ty, s) => Expr::Typed(b(self.hoist_inner(inner)?), ty.clone(), *s),
             Expr::MethodCall(recv, ty, m, args, s) => {
@@ -2247,7 +2325,11 @@ impl CodeGen {
                 Expr::MethodCall(b(recv), ty.clone(), m.clone(), new_args, *s)
             }
             Expr::Binary(l, op, r, s) => Expr::Binary(b(self.hoist_inner(l)?), *op, b(self.hoist_inner(r)?), *s),
-            Expr::Assign(l, r, s) => Expr::Assign(b(self.hoist_inner(l)?), b(self.hoist_inner(r)?), *s),
+            Expr::Assign(l, r, s) => {
+                let target = self.hoist_inner(l)?;
+                let target_ty = self.infer_type(&target);
+                Expr::Assign(b(target), b(self.hoist_inner_as(r, Some(&target_ty))?), *s)
+            }
             Expr::CompoundAssign(l, op, r, s) => Expr::CompoundAssign(b(self.hoist_inner(l)?), *op, b(self.hoist_inner(r)?), *s),
             Expr::NullCoalesce(l, r, s) => Expr::NullCoalesce(b(self.hoist_inner(l)?), b(self.hoist_inner(r)?), *s),
             Expr::Index(l, r, s) => Expr::Index(b(self.hoist_inner(l)?), b(self.hoist_inner(r)?), *s),
@@ -2263,16 +2345,21 @@ impl CodeGen {
             Expr::Cast(e, t, s) => Expr::Cast(b(self.hoist_inner(e)?), t.clone(), *s),
             Expr::Call(callee, args, s) => {
                 let callee = self.hoist_inner(callee)?;
+                let params: Vec<CType> = match self.infer_type(&callee) {
+                    CType::Function(params, _) => params,
+                    _ => Vec::new(),
+                };
                 let mut new_args = Vec::with_capacity(args.len());
-                for a in args {
-                    new_args.push(self.hoist_inner(a)?);
+                for (i, a) in args.iter().enumerate() {
+                    new_args.push(self.hoist_inner_as(a, params.get(i))?);
                 }
                 Expr::Call(b(callee), new_args, *s)
             }
             Expr::StructLit(name, fields, s) => {
                 let mut new_fields = Vec::with_capacity(fields.len());
                 for (n, e) in fields {
-                    new_fields.push((n.clone(), self.hoist_inner(e)?));
+                    let field_ty = self.struct_field(name, n).map(|(ty, _)| ty);
+                    new_fields.push((n.clone(), self.hoist_inner_as(e, field_ty.as_ref())?));
                 }
                 Expr::StructLit(name.clone(), new_fields, *s)
             }
@@ -2339,10 +2426,10 @@ impl CodeGen {
 
     /// Emit the construction of an array literal into a statement temporary
     /// and return the identifier reading it.
-    fn hoist_array_literal(&mut self, elements: &[Expr], span: Span) -> Result<Expr, CodegenError> {
+    fn hoist_array_literal(&mut self, elements: &[Expr], elem_hint: Option<&CType>, span: Span) -> Result<Expr, CodegenError> {
         let elem_ty = match elements.first() {
             Some(first) => self.infer_type(first),
-            None => CType::Unknown,
+            None => elem_hint.cloned().unwrap_or(CType::Unknown),
         };
         let arr_ty = CType::Array(Box::new(elem_ty.clone()));
         let tmp = self.new_temp(&arr_ty, true);
@@ -2511,7 +2598,7 @@ impl CodeGen {
             Expr::Await(e, _) => self.infer_type(e),
             Expr::Cast(_, target, _) => self.ctype(target),
             Expr::Range(_, _, _) => CType::Array(Box::new(CType::Int)),
-            Expr::Action(params, ret, _, _) => CType::Function(
+            Expr::Action(params, ret, _, _, _) => CType::Function(
                 params.iter().map(|p| self.ctype(&p.ty)).collect(),
                 Box::new(ret.as_ref().map(|t| self.ctype(t)).unwrap_or(CType::Void)),
             ),
@@ -2615,8 +2702,13 @@ impl CodeGen {
         if sig.is_extern {
             // Strings cross the boundary as C strings; a returned C string is
             // copied into a fresh object.
+            // A function crosses as its bare code pointer (the checker has
+            // made sure it captures nothing); a returned C function pointer
+            // is wrapped in a new function value.
             if sig.ret == CType::Str {
                 self.emit("str_new(");
+            } else if matches!(sig.ret, CType::Function(_, _)) {
+                self.emit("rx_fn_from_c((rx_code)");
             }
             self.emit(&format!("{}(", name));
             for (i, arg) in args.iter().enumerate() {
@@ -2624,7 +2716,11 @@ impl CodeGen {
                     self.emit(", ");
                 }
                 let param = sig.params.get(i).cloned();
-                if param == Some(CType::Str) || self.infer_type(arg) == CType::Str {
+                if let Some(CType::Function(params, ret)) = &param {
+                    self.emit(&format!("(({})(", self.c_code_type(params, ret, false)));
+                    self.gen_expr_borrowed(arg, param.as_ref())?;
+                    self.emit(")->code)");
+                } else if param == Some(CType::Str) || self.infer_type(arg) == CType::Str {
                     self.emit("str_cstr(");
                     self.gen_expr_borrowed(arg, param.as_ref())?;
                     self.emit(")");
@@ -2633,7 +2729,7 @@ impl CodeGen {
                 }
             }
             self.emit(")");
-            if sig.ret == CType::Str {
+            if sig.ret == CType::Str || matches!(sig.ret, CType::Function(_, _)) {
                 self.emit(")");
             }
             return Ok(self.needs_release(&sig.ret));
@@ -2894,6 +2990,14 @@ impl CodeGen {
                     self.emit(&format!("(({})rx_weak_load({}))", c, name));
                     return Ok(true);
                 }
+                if self.lookup_plain(name).is_none() && !self.globals.contains_key(name) && self.fns.contains_key(name) {
+                    // A named function used as a value: its static object.
+                    if !self.fn_values.iter().any(|n| n == name) {
+                        self.fn_values.push(name.clone());
+                    }
+                    self.emit(&format!("(&__rx_fnval_{})", name));
+                    return Ok(false);
+                }
                 self.emit(name);
                 Ok(false)
             }
@@ -2973,13 +3077,25 @@ impl CodeGen {
                     _ => true,
                 };
                 if through_value {
-                    if let CType::Function(params, ret) = self.infer_type(callee) {
-                        self.emit("(");
+                    let callee_ty = self.infer_type(callee);
+                    if let CType::Function(params, ret) = &callee_ty {
+                        // The object says how its code is called: with the
+                        // arguments alone, or with the object first so the
+                        // code can reach its captured values. Only one of
+                        // the two calls runs, so the arguments are
+                        // evaluated once.
+                        let f = self.new_temp(&callee_ty, false);
+                        let (args_text, ()) = self.capture(|g| g.gen_args(args, params))?;
+                        self.emit(&format!("({} = ", f));
                         self.gen_expr_borrowed(callee, None)?;
-                        self.emit(")(");
-                        self.gen_args(args, &params)?;
-                        self.emit(")");
-                        return Ok(self.needs_release(&ret));
+                        let with_object = self.c_code_type(params, ret, true);
+                        let plain = self.c_code_type(params, ret, false);
+                        let sep = if args.is_empty() { "" } else { ", " };
+                        self.emit(&format!(
+                            ", {f}->captures ? (({with_object}){f}->code)({f}{sep}{args}) : (({plain}){f}->code)({args}))",
+                            f = f, with_object = with_object, plain = plain, sep = sep, args = args_text
+                        ));
+                        return Ok(self.needs_release(ret));
                     }
                 }
                 if let Expr::Identifier(name, _) = callee.as_ref() {
@@ -3273,67 +3389,200 @@ impl CodeGen {
                 self.emit(")");
                 Ok(true)
             }
-            Expr::Action(params, return_type, body, _) => {
-                // Generate a static C function for this closure
-                let closure_id = self.closure_counter;
-                self.closure_counter += 1;
-                let fn_name = format!("__rx_closure_{}", closure_id);
-
-                let ret_c = return_type.as_ref()
-                    .map(|t| self.type_to_c(t))
-                    .unwrap_or_else(|| "void".to_string());
-
-                let param_strs: Vec<String> = params.iter()
-                    .map(|p| format!("{} {}", self.type_to_c(&p.ty), p.name))
-                    .collect();
-                let params_c = if param_strs.is_empty() {
-                    "void".to_string()
-                } else {
-                    param_strs.join(", ")
-                };
-
-                // Generate the closure body with its own function state
-                let mut body_gen = CodeGen::new();
-                body_gen.structs = self.structs.clone();
-                body_gen.fns = self.fns.clone();
-                body_gen.globals = self.globals.clone();
-                body_gen.aliases = self.aliases.clone();
-                body_gen.string_literals = std::mem::take(&mut self.string_literals);
-                body_gen.closure_counter = self.closure_counter;
-                body_gen.indent = 1;
-                let ret_ty = return_type.as_ref().map(|t| self.ctype(t)).unwrap_or(CType::Void);
-                body_gen.begin_function(ret_ty, false, false);
-                for p in params {
-                    let ty = self.ctype(&p.ty);
-                    body_gen.plain_locals.push((p.name.clone(), ty));
-                }
-                let (inner, ()) = body_gen.capture(|g| {
-                    g.gen_block(body)?;
-                    if !Self::block_terminates(body) {
-                        g.emit_scope_releases();
-                    }
-                    Ok(())
-                })?;
-                body_gen.emit_temp_decls();
-                body_gen.emit(&inner);
-                self.string_literals = std::mem::take(&mut body_gen.string_literals);
-                self.closure_counter = body_gen.closure_counter;
-                self.closure_defs.push_str(&body_gen.closure_defs);
-
-                self.closure_defs.push_str(&format!(
-                    "static {} {}({}) {{\n{}}}\n\n",
-                    ret_c, fn_name, params_c, body_gen.output
-                ));
-
-                // Emit the function pointer at the call site
-                self.emit(&fn_name);
-                Ok(false)
-            }
+            Expr::Action(params, return_type, body, captures, span) => self.gen_action(params, return_type.as_deref(), body, captures, *span),
             Expr::Try(_, span) => Err(CodegenError::new(
                 "'try' in a position the compiler cannot hoist",
                 *span,
             )),
         }
+    }
+
+    /// An action. Its body becomes a static C function. An action that uses
+    /// nothing from around it is a static, immortal `rx_fn`; one that
+    /// captures is a new object holding the captured values, built where the
+    /// action is written: plain values are copied, references are retained,
+    /// and a `weak` variable stays weak.
+    fn gen_action(&mut self, params: &[crate::parser::Param], return_type: Option<&Type>, body: &Block, captures: &[String], span: Span) -> Result<bool, CodegenError> {
+        /// How one captured variable is stored and handed to the body.
+        enum Kind {
+            /// A value or a strong reference of this type.
+            Strong(CType),
+            /// A `weak` variable: the handle is copied.
+            Weak(CType),
+            /// `self` of a reference type: the pointer, retained.
+            SelfRef(String),
+            /// `self` of a value struct: a copy of the struct.
+            SelfValue(String),
+        }
+
+        let closure_id = self.closure_counter;
+        self.closure_counter += 1;
+        let fn_name = format!("__rx_closure_{}", closure_id);
+        let env_name = format!("{}_env", fn_name);
+
+        let mut kinds: Vec<(String, Kind)> = Vec::new();
+        for name in captures {
+            let kind = if name == "self" {
+                match &self.current_self {
+                    Some(CType::Ref(n)) => Kind::SelfRef(n.clone()),
+                    Some(CType::Value(n)) => Kind::SelfValue(n.clone()),
+                    _ => return Err(CodegenError::new("an action uses 'self' outside a method", span)),
+                }
+            } else if let Some((ty, true)) = self.lookup_local(name) {
+                Kind::Weak(ty)
+            } else {
+                match self.lookup_plain(name) {
+                    Some(CType::Unknown) | None => {
+                        return Err(CodegenError::new(
+                            format!("an action uses '{}', whose type is not known here; give the variable a type", name),
+                            span,
+                        ));
+                    }
+                    Some(ty) => Kind::Strong(ty),
+                }
+            };
+            kinds.push((name.clone(), kind));
+        }
+
+        let ret_ty = return_type.map(|t| self.ctype(t)).unwrap_or(CType::Void);
+        let ret_c = self.c_name(&ret_ty);
+        let mut param_strs: Vec<String> = Vec::new();
+        if !kinds.is_empty() {
+            param_strs.push("void* __rx_self".to_string());
+        }
+        param_strs.extend(params.iter().map(|p| format!("{} {}", self.type_to_c(&p.ty), p.name)));
+        let params_c = if param_strs.is_empty() { "void".to_string() } else { param_strs.join(", ") };
+
+        // Generate the body with its own function state.
+        let mut body_gen = CodeGen::for_target(self.target);
+        body_gen.structs = self.structs.clone();
+        body_gen.fns = self.fns.clone();
+        body_gen.globals = self.globals.clone();
+        body_gen.aliases = self.aliases.clone();
+        body_gen.string_literals = std::mem::take(&mut self.string_literals);
+        body_gen.fn_values = std::mem::take(&mut self.fn_values);
+        body_gen.action_values = std::mem::take(&mut self.action_values);
+        body_gen.closure_counter = self.closure_counter;
+        body_gen.indent = 1;
+        body_gen.begin_function(ret_ty, false, false);
+
+        // The captured values, under their own names. Values and strong
+        // references are borrowed from the object, which outlives the call.
+        let mut prologue = String::new();
+        if !kinds.is_empty() {
+            prologue.push_str(&format!("    {0}* __rx_env = ({0}*)__rx_self;\n", env_name));
+        }
+        for (name, kind) in &kinds {
+            match kind {
+                Kind::Strong(ty) => {
+                    prologue.push_str(&format!("    {} {} = __rx_env->{};\n", self.c_name(ty), name, name));
+                    body_gen.plain_locals.push((name.clone(), ty.clone()));
+                }
+                Kind::Weak(ty) => {
+                    prologue.push_str(&format!("    rx_weak {0} = rx_weak_copy(__rx_env->{0});\n", name));
+                    body_gen.declare_local(name, ty, true);
+                }
+                Kind::SelfRef(n) => {
+                    prologue.push_str(&format!("    {}* self = __rx_env->self;\n", n));
+                    body_gen.current_self = Some(CType::Ref(n.clone()));
+                }
+                Kind::SelfValue(n) => {
+                    prologue.push_str(&format!("    {}* self = &__rx_env->self;\n", n));
+                    body_gen.current_self = Some(CType::Value(n.clone()));
+                }
+            }
+        }
+        for p in params {
+            let ty = self.ctype(&p.ty);
+            body_gen.plain_locals.push((p.name.clone(), ty));
+        }
+        let (inner, ()) = body_gen.capture(|g| {
+            g.gen_block(body)?;
+            if !Self::block_terminates(body) {
+                g.emit_scope_releases();
+            }
+            Ok(())
+        })?;
+        body_gen.emit(&prologue);
+        body_gen.emit_temp_decls();
+        body_gen.emit(&inner);
+        self.string_literals = std::mem::take(&mut body_gen.string_literals);
+        self.fn_values = std::mem::take(&mut body_gen.fn_values);
+        self.action_values = std::mem::take(&mut body_gen.action_values);
+        self.closure_counter = body_gen.closure_counter;
+
+        let mut defs = String::new();
+        if !kinds.is_empty() {
+            defs.push_str(&format!("typedef struct {} {{\n    rx_fn __rx_base;\n", env_name));
+            for (name, kind) in &kinds {
+                match kind {
+                    Kind::Strong(ty) => defs.push_str(&format!("    {} {};\n", self.c_name(ty), name)),
+                    Kind::Weak(_) => defs.push_str(&format!("    rx_weak {};\n", name)),
+                    Kind::SelfRef(n) => defs.push_str(&format!("    {}* self;\n", n)),
+                    Kind::SelfValue(n) => defs.push_str(&format!("    {} self;\n", n)),
+                }
+            }
+            defs.push_str(&format!("}} {};\n\n", env_name));
+        }
+        // Actions written inside this one come first: the body refers to them.
+        defs.push_str(&body_gen.closure_defs);
+        defs.push_str(&format!("static {} {}({}) {{\n{}}}\n\n", ret_c, fn_name, params_c, body_gen.output));
+
+        if kinds.is_empty() {
+            let value = format!("{}_val", fn_name);
+            defs.push_str(&format!("static rx_fn {} = RX_FN_STATIC({});\n\n", value, fn_name));
+            self.closure_defs.push_str(&defs);
+            self.emit(&format!("(&{})", value));
+            self.action_values.push(value);
+            return Ok(false);
+        }
+
+        // Dealloc: give back what the object holds, then its memory.
+        defs.push_str(&format!("static void {}_dealloc(void* __rx_p) {{\n    {}* __rx_e = ({}*)__rx_p;\n", fn_name, env_name, env_name));
+        for (name, kind) in &kinds {
+            match kind {
+                Kind::Strong(ty) => {
+                    if let Some(stmt) = self.release_stmt(ty, &format!("__rx_e->{}", name)) {
+                        defs.push_str(&format!("    {}\n", stmt));
+                    }
+                }
+                Kind::Weak(_) => defs.push_str(&format!("    rx_weak_drop(__rx_e->{});\n", name)),
+                Kind::SelfRef(_) => defs.push_str("    rx_release(__rx_e->self);\n"),
+                Kind::SelfValue(n) => {
+                    if let Some(stmt) = self.release_stmt(&CType::Value(n.clone()), "__rx_e->self") {
+                        defs.push_str(&format!("    {}\n", stmt));
+                    }
+                }
+            }
+        }
+        defs.push_str("    rx_free(__rx_e);\n}\n\n");
+
+        // Make: every captured value is passed borrowed and kept here.
+        let make_params: Vec<String> = kinds.iter().map(|(name, kind)| match kind {
+            Kind::Strong(ty) => format!("{} {}", self.c_name(ty), name),
+            Kind::Weak(_) => format!("rx_weak {}", name),
+            Kind::SelfRef(n) | Kind::SelfValue(n) => format!("{}* self", n),
+        }).collect();
+        defs.push_str(&format!("static rx_fn* {}_make({}) {{\n", fn_name, make_params.join(", ")));
+        defs.push_str(&format!("    {0}* __rx_e = ({0}*)rx_calloc(1, sizeof({0}));\n", env_name));
+        defs.push_str("    if (!__rx_e) rx_panic(\"out of memory allocating an action\");\n");
+        defs.push_str(&format!("    rx_object_init(&__rx_e->__rx_base.header, RX_TYPE_FN, {}_dealloc);\n", fn_name));
+        defs.push_str(&format!("    __rx_e->__rx_base.code = (rx_code){};\n    __rx_e->__rx_base.captures = true;\n", fn_name));
+        for (name, kind) in &kinds {
+            match kind {
+                Kind::Strong(ty) => defs.push_str(&format!("    __rx_e->{} = {};\n", name, self.retain_expr(ty, name))),
+                Kind::Weak(_) => defs.push_str(&format!("    __rx_e->{0} = rx_weak_copy({0});\n", name)),
+                Kind::SelfRef(n) => defs.push_str(&format!("    __rx_e->self = ({}*)rx_retain(self);\n", n)),
+                Kind::SelfValue(n) => defs.push_str(&format!("    __rx_e->self = {};\n", self.retain_expr(&CType::Value(n.clone()), "(*self)"))),
+            }
+        }
+        defs.push_str("    return &__rx_e->__rx_base;\n}\n\n");
+        self.closure_defs.push_str(&defs);
+
+        // Build the object where the action is written (+1).
+        let args: Vec<&str> = kinds.iter().map(|(name, _)| name.as_str()).collect();
+        self.emit(&format!("{}_make({})", fn_name, args.join(", ")));
+        Ok(true)
     }
 
     /// UI widget constructors and theme colors that map straight to runtime

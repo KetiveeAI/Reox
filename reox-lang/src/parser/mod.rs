@@ -1338,7 +1338,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error_here("expected '{' to start the body of an action"));
                 }
                 let body = self.parse_block()?;
-                Ok(Expr::Action(params, return_type, Box::new(body), token.span))
+                Ok(Expr::Action(params, return_type, Box::new(body), Vec::new(), token.span))
             }
             TokenKind::LBracket => {
                 self.advance();

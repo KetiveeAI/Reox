@@ -1,0 +1,118 @@
+// reox-spec.md, "Actions that capture": an action may use the variables of
+// the function around it, and `self`. It takes them when it is created:
+// a number or struct is copied, so a later change to the variable
+// is not seen by the action.
+
+struct Point {
+    x: int,
+    y: int
+
+    fn summer() -> fn() -> int {
+        return action() -> int {
+            return self.x + y;
+        };
+    }
+}
+
+struct Button {
+    label: string,
+    on_click: fn() -> string
+}
+
+fn twice(x: int) -> int {
+    return x * 2;
+}
+
+fn make_adder(k: int) -> fn(int) -> int {
+    return action(x: int) -> int {
+        return x + k;
+    };
+}
+
+fn greeter(name: string) -> fn(string) -> string {
+    let greeting: string = "hello";
+    return action(mark: string) -> string {
+        return greeting + " " + name + mark;
+    };
+}
+
+fn apply(f: fn(int) -> int, v: int) -> int {
+    return f(v);
+}
+
+fn squares() -> [fn() -> int] {
+    let first: int = 2;
+    let second: int = 3;
+    return [
+        action() -> int {
+            return first * first;
+        },
+        action() -> int {
+            return second * second;
+        },
+    ];
+}
+
+fn main() {
+    // A function that builds a function.
+    let add5 = make_adder(5);
+    println(add5(1));
+    println(apply(add5, 10));
+    println(make_adder(2)(3));
+
+    // Captured strings, and a parameter of the action next to them.
+    let g = greeter("reox");
+    println(g("!"));
+
+    // The value is taken when the action is created.
+    let mut k: int = 1;
+    let snapshot = action() -> int {
+        return k;
+    };
+    k = 100;
+    println(snapshot());
+    println(k);
+
+    // Named functions, actions that capture and actions that do not are
+    // one type and can sit in the same array.
+    let fs: [fn(int) -> int] = [add5, twice, make_adder(100)];
+    let mut total: int = 0;
+    for f in fs {
+        total = total + f(1);
+    }
+    println(total);
+
+    // `self`, and a field of it by its bare name.
+    let p = Point { x: 3, y: 4 };
+    println(p.summer()());
+
+    // An action in a struct field.
+    let title: string = "saved";
+    let b = Button {
+        label: "Save",
+        on_click: action() -> string {
+            return title + "!";
+        },
+    };
+    println(b.on_click());
+
+    // An action inside an action: both take `factor`.
+    let factor: int = 3;
+    let scale = action() -> fn(int) -> int {
+        return action(x: int) -> int {
+            return x * factor;
+        };
+    };
+    println(scale()(4));
+
+    for s in squares() {
+        println(s());
+    }
+
+    // A captured optional.
+    let name: string? = "opt";
+    let shown = action() -> string {
+        return name ?? "none";
+    };
+    println(shown());
+}

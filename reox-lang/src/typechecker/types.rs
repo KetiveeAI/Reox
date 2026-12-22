@@ -360,12 +360,17 @@ impl MethodInfo {
 #[derive(Debug)]
 struct Scope {
     symbols: HashMap<String, Symbol>,
+    /// Immutable variables of this scope that are known to hold a function
+    /// C can call directly: a named function, an action that uses nothing
+    /// from around it, or a pointer C returned.
+    plain_fns: std::collections::HashSet<String>,
 }
 
 impl Scope {
     fn new() -> Self {
         Self {
             symbols: HashMap::new(),
+            plain_fns: std::collections::HashSet::new(),
         }
     }
 }
@@ -423,6 +428,27 @@ impl SymbolTable {
     /// Number of open scopes; the global scope is 1.
     pub fn depth(&self) -> usize {
         self.scopes.len()
+    }
+
+    /// Record that the variable `name` of the innermost scope holds a
+    /// function C can call directly.
+    pub fn mark_plain_fn(&mut self, name: &str) {
+        if let Some(scope) = self.scopes.last_mut() {
+            if scope.symbols.contains_key(name) {
+                scope.plain_fns.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Whether the variable `name` (as it resolves here) was marked with
+    /// `mark_plain_fn`.
+    pub fn is_plain_fn(&self, name: &str) -> bool {
+        for scope in self.scopes.iter().rev() {
+            if scope.symbols.contains_key(name) {
+                return scope.plain_fns.contains(name);
+            }
+        }
+        false
     }
 
     /// Look up a symbol and the index of the scope that declares it

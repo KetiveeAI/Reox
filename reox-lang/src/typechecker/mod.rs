@@ -187,6 +187,9 @@ pub struct TypeChecker {
     /// own scope. A local declared in a scope below it (but above the
     /// global scope) belongs to the enclosing function.
     action_floors: Vec<usize>,
+    /// For each action in `action_floors`: the variables of the function
+    /// around it that its body has used so far, in first-use order.
+    action_captures: Vec<Vec<String>>,
     /// Set while the callee of a direct call `name(args)` is inferred, so a
     /// function name there is a call and not a use as a value.
     callee_position: bool,
@@ -242,6 +245,7 @@ impl TypeChecker {
             current_fn_name: String::new(),
             try_depth: 0,
             action_floors: Vec::new(),
+            action_captures: Vec::new(),
             callee_position: false,
             extern_fns: HashSet::new(),
             in_try_expr: false,
@@ -1118,6 +1122,43 @@ impl TypeChecker {
         self.symbols.lookup_struct(&ctx.type_name)?.fields.get(name).cloned()
     }
 
+    /// Whether a symbol declared in scope `scope` belongs to the function
+    /// around the action being checked (and so is captured by it).
+    fn is_captured_scope(&self, scope: usize) -> bool {
+        matches!(self.action_floors.last(), Some(floor) if scope >= 1 && scope < *floor)
+    }
+
+    /// Record the use of the variable `name`, declared in scope `scope`, in
+    /// every enclosing action that does not declare it itself.
+    fn note_capture(&mut self, name: &str, scope: usize) {
+        if scope == 0 {
+            return;
+        }
+        for (floor, captures) in self.action_floors.iter().zip(self.action_captures.iter_mut()) {
+            if scope < *floor && !captures.iter().any(|c| c == name) {
+                captures.push(name.to_string());
+            }
+        }
+    }
+
+    /// Record a use of `self` in every enclosing action.
+    fn note_self_capture(&mut self) {
+        for captures in self.action_captures.iter_mut() {
+            if !captures.iter().any(|c| c == "self") {
+                captures.push("self".to_string());
+            }
+        }
+    }
+
+    /// A `ref struct` or layer instance: an object that every holder shares,
+    /// so a change made through a captured reference is seen by all.
+    fn is_shared_object(&self, ty: &ResolvedType) -> bool {
+        match self.resolve_type(ty) {
+            ResolvedType::Struct(name) => self.ref_types.contains(&name),
+            _ => false,
+        }
+    }
+
     /// Check that `target` may be assigned to: its root must be a mutable
     /// variable, or `self` inside a `mut` method.
     fn check_assignable(&mut self, target: &Expr) {
@@ -1126,6 +1167,27 @@ impl TypeChecker {
                 self.check_assignable(&Expr::SelfRef(*span));
             }
             Expr::Identifier(name, span) => {
+                if let Some((scope, sym)) = self.symbols.lookup_with_scope(name) {
+                    let captured = matches!(sym.kind, SymbolKind::Variable | SymbolKind::Parameter)
+                        && self.is_captured_scope(scope);
+                    let ty = sym.ty.clone();
+                    if captured && !self.is_shared_object(&ty) {
+                        // The action holds its own copy: a change would be
+                        // lost when the action returns.
+                        // A value is the action's own copy, so the change
+                        // would be lost. An array or map is shared, but
+                        // changing one from inside an action is not
+                        // supported yet.
+                        let message = if self.is_reference_type(&ty) {
+                            format!("cannot change '{}' inside an action: an action can read an array or map from around it, not change it", name)
+                        } else {
+                            format!("cannot change '{}' inside an action: the action has its own copy of it", name)
+                        };
+                        self.errors.push(TypeError::new(message, span)
+                            .with_hint("keep state that an action changes in a 'ref struct'".to_string()));
+                        return;
+                    }
+                }
                 if let Some(sym) = self.symbols.lookup(name) {
                     if !sym.mutable {
                         let what = if sym.kind == SymbolKind::Parameter { "parameter" } else { "immutable variable" };
@@ -1138,6 +1200,15 @@ impl TypeChecker {
             }
             Expr::SelfRef(span) => {
                 let ctx = self.current_self.clone();
+                if let (Some(ctx), false) = (&ctx, self.action_floors.is_empty()) {
+                    if !self.is_shared_object(&ResolvedType::Struct(ctx.type_name.clone())) {
+                        self.errors.push(TypeError::new(
+                            "cannot change 'self' inside an action: the action has its own copy of it",
+                            span,
+                        ).with_hint("keep state that an action changes in a 'ref struct'".to_string()));
+                        return;
+                    }
+                }
                 match ctx {
                     Some(ctx) if !ctx.is_mut => self.errors.push(TypeError::new(
                         format!(
@@ -1365,6 +1436,80 @@ impl TypeChecker {
             ));
         }
         None
+    }
+
+    /// Whether `name` resolves here to a function declared with `extern fn`.
+    fn is_extern_fn(&self, name: &str) -> bool {
+        self.extern_fns.contains(name)
+            && self.symbols.lookup(name).is_some_and(|s| s.kind == SymbolKind::Function)
+    }
+
+    /// Whether `expr` is known, where it stands, to be a function that C can
+    /// call directly: one that carries no captured values. Called after the
+    /// expression has been checked.
+    fn is_plain_function_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Identifier(name, _) => match self.symbols.lookup(name) {
+                Some(sym) if sym.kind == SymbolKind::Function => true,
+                Some(_) => self.symbols.is_plain_fn(name),
+                None => false,
+            },
+            Expr::Action(_, _, _, _, span) => matches!(
+                self.resolutions.get(&SiteKey::new(SiteKind::Action, *span)),
+                Some(Resolution::Captures(names)) if names.is_empty()
+            ),
+            Expr::Call(callee, _, _) => matches!(callee.as_ref(), Expr::Identifier(name, _) if self.is_extern_fn(name)),
+            _ => false,
+        }
+    }
+
+    /// C calls a function through a bare code address, so a function handed
+    /// to an `extern fn` must carry no captured values, and the compiler must
+    /// be able to see that where the call is written.
+    fn check_functions_given_to_c(&mut self, extern_name: &str, callee: &ResolvedType, args: &[Expr]) {
+        let params = match callee {
+            ResolvedType::Function { params, .. } => params.clone(),
+            _ => return,
+        };
+        for (arg, param) in args.iter().zip(params.iter()) {
+            if !matches!(self.resolve_type(param), ResolvedType::Function { .. }) {
+                continue;
+            }
+            if self.is_plain_function_expr(arg) {
+                continue;
+            }
+            let (message, hint) = match arg {
+                Expr::Action(_, _, _, _, span) => {
+                    let names = match self.resolutions.get(&SiteKey::new(SiteKind::Action, *span)) {
+                        Some(Resolution::Captures(names)) => names.clone(),
+                        _ => Vec::new(),
+                    };
+                    let list: Vec<String> = names.iter().map(|n| format!("'{}'", n)).collect();
+                    (
+                        format!(
+                            "this action uses {} from the function around it and cannot be passed to extern fn '{}'",
+                            list.join(", "), extern_name
+                        ),
+                        "C can only call an action that uses nothing from around it".to_string(),
+                    )
+                }
+                Expr::Identifier(name, _) => (
+                    format!(
+                        "'{}' may hold an action that uses variables from around it and cannot be passed to extern fn '{}'",
+                        name, extern_name
+                    ),
+                    "pass a named function, or an action that uses nothing from around it".to_string(),
+                ),
+                _ => (
+                    format!(
+                        "this value may hold an action that uses variables from around it and cannot be passed to extern fn '{}'",
+                        extern_name
+                    ),
+                    "pass a named function, or an action that uses nothing from around it".to_string(),
+                ),
+            };
+            self.errors.push(TypeError::new(message, &arg.span()).with_hint(hint));
+        }
     }
 
     /// Check call arguments against parameter types.
@@ -2257,6 +2402,8 @@ impl TypeChecker {
             }
         }
 
+        let plain_fn = !l.mutable && !l.is_weak
+            && l.init.as_ref().is_some_and(|init| self.is_plain_function_expr(init));
         if let Err(e) = self.symbols.define(Symbol {
             name: l.name.clone(),
             ty: final_type,
@@ -2264,6 +2411,8 @@ impl TypeChecker {
             kind: SymbolKind::Variable,
         }) {
             self.errors.push(TypeError::new(e, &l.span));
+        } else if plain_fn {
+            self.symbols.mark_plain_fn(&l.name);
         }
     }
 
@@ -2389,15 +2538,8 @@ impl TypeChecker {
                     let ty = sym.ty.clone();
                     let kind = sym.kind.clone();
                     self.check_visible(name, span);
-                    if let Some(floor) = self.action_floors.last() {
-                        if scope >= 1 && scope < *floor && matches!(kind, SymbolKind::Variable | SymbolKind::Parameter) {
-                            self.errors.push(TypeError::new(
-                                format!("an action cannot use '{}' from the function around it", name),
-                                span,
-                            ).with_hint("actions do not capture variables yet; pass the value as a parameter of the action".to_string()));
-                            // Keep the variable's type so one mistake is one error.
-                            return ty;
-                        }
+                    if matches!(kind, SymbolKind::Variable | SymbolKind::Parameter) {
+                        self.note_capture(name, scope);
                     }
                     if kind == SymbolKind::Function && !as_callee {
                         if let Some(err) = self.function_value_error(name, &ty) {
@@ -2424,6 +2566,7 @@ impl TypeChecker {
                     ResolvedType::Error
                 } else if let Some(field_ty) = self.implicit_self_field(name) {
                     // Inside a method a bare field name reads through `self`.
+                    self.note_self_capture();
                     self.record(SiteKind::Ident, *span, Resolution::ImplicitSelf);
                     field_ty
                 } else {
@@ -2513,7 +2656,13 @@ impl TypeChecker {
                 self.callee_position = matches!(callee.as_ref(), Expr::Identifier(_, _));
                 let callee_ty = self.infer_expr_type(callee);
                 self.callee_position = false;
-                self.check_call(&callee_ty, args, span)
+                let result = self.check_call(&callee_ty, args, span);
+                if let Expr::Identifier(name, _) = callee.as_ref() {
+                    if self.is_extern_fn(name) {
+                        self.check_functions_given_to_c(name, &callee_ty, args);
+                    }
+                }
+                result
             }
             Expr::Try(inner, span) => {
                 if !self.current_fn_throws && self.try_depth == 0 {
@@ -2558,13 +2707,10 @@ impl TypeChecker {
                 }
             }
             Expr::SelfRef(span) => match &self.current_self {
-                Some(ctx) => ResolvedType::Struct(ctx.type_name.clone()),
-                None if !self.action_floors.is_empty() => {
-                    self.errors.push(TypeError::new(
-                        "an action cannot use 'self' from the method around it",
-                        span,
-                    ).with_hint("actions do not capture variables yet; pass the value as a parameter of the action".to_string()));
-                    ResolvedType::Error
+                Some(ctx) => {
+                    let ty = ResolvedType::Struct(ctx.type_name.clone());
+                    self.note_self_capture();
+                    ty
                 }
                 None => {
                     self.errors.push(TypeError::new(
@@ -2702,7 +2848,23 @@ impl TypeChecker {
                 if elements.is_empty() {
                     ResolvedType::Array(Box::new(ResolvedType::Unknown))
                 } else {
+                    // The first element gives the element type; every
+                    // other element is checked against it.
                     let elem_ty = self.infer_expr_type(&elements[0]);
+                    for (i, element) in elements.iter().enumerate().skip(1) {
+                        let ty = self.infer_expecting(element, Some(&elem_ty));
+                        if !elem_ty.is_assignable_from(&ty) {
+                            self.errors.push(TypeError::new(
+                                format!(
+                                    "array element {} type mismatch: expected '{}', found '{}'",
+                                    i + 1,
+                                    elem_ty.display_name(),
+                                    ty.display_name()
+                                ),
+                                &element.span(),
+                            ));
+                        }
+                    }
                     ResolvedType::Array(Box::new(elem_ty))
                 }
             }
@@ -2826,17 +2988,18 @@ impl TypeChecker {
                 // Range produces an array of integers
                 ResolvedType::Array(Box::new(ResolvedType::Int))
             }
-            Expr::Action(params, return_type, body, span) => {
+            Expr::Action(params, return_type, body, _, span) => {
                 let param_types: Vec<ResolvedType> = params.iter()
                     .map(|p| self.resolve_parser_type(&p.ty, &p.span))
                     .collect();
                 let ret = return_type.as_ref()
                     .map(|t| self.resolve_parser_type(t, span))
                     .unwrap_or(ResolvedType::Void);
-                // The body is a function of its own: its parameters and
-                // locals, global declarations, and nothing from the function
-                // around it (no captures).
+                // The body is a function of its own. A variable of the
+                // function around it (or `self`) that the body uses is a
+                // capture: the action takes its value when it is created.
                 self.action_floors.push(self.symbols.depth());
+                self.action_captures.push(Vec::new());
                 self.symbols.push_scope();
                 for (param, ty) in params.iter().zip(param_types.iter()) {
                     if let Err(msg) = self.symbols.define(Symbol {
@@ -2852,15 +3015,15 @@ impl TypeChecker {
                 let saved_throws = std::mem::replace(&mut self.current_fn_throws, false);
                 let saved_name = std::mem::replace(&mut self.current_fn_name, "action".to_string());
                 let saved_try = std::mem::replace(&mut self.try_depth, 0);
-                let saved_self = self.current_self.take();
                 self.check_block(body);
-                self.current_self = saved_self;
                 self.try_depth = saved_try;
                 self.current_fn_name = saved_name;
                 self.current_fn_throws = saved_throws;
                 self.current_return_type = saved_return;
                 self.symbols.pop_scope();
                 self.action_floors.pop();
+                let captures = self.action_captures.pop().unwrap_or_default();
+                self.record(SiteKind::Action, *span, Resolution::Captures(captures));
                 ResolvedType::Function {
                     params: param_types,
                     ret: Box::new(ret),

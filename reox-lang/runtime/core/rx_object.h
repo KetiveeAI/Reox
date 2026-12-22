@@ -53,7 +53,8 @@ enum {
     RX_TYPE_MAP    = 3,
     RX_TYPE_VIEW   = 4,
     RX_TYPE_WINDOW = 5,
-    RX_TYPE_APP    = 6
+    RX_TYPE_APP    = 6,
+    RX_TYPE_FN     = 7
 };
 
 /* Initialise a header in freshly allocated memory: refcount 1. */
@@ -133,6 +134,35 @@ size_t rx_weak_table_count(void);
 /* Release the weak table's storage. Only valid when no entries are in use;
  * called at process exit by tests so leak checkers see a clean heap. */
 void rx_weak_table_shutdown(void);
+
+/* ============================================================================
+ * Function values
+ *
+ * A value of a REOX function type (`fn(int) -> int`) is a pointer to an
+ * rx_fn. `code` is the C function to run. When `captures` is false it has
+ * exactly the C signature of the function type and the object holds nothing
+ * else: named functions and actions that use nothing from around them are
+ * such objects, static and immortal, so they cost no allocation. When
+ * `captures` is true the object is the head of a larger compiler generated
+ * struct holding the captured values, and `code` takes the object itself as
+ * a first `void*` argument.
+ * ============================================================================ */
+
+typedef void (*rx_code)(void);
+
+typedef struct rx_fn {
+    rx_object header;
+    rx_code   code;
+    bool      captures;
+} rx_fn;
+
+/* Initialiser of a static function value for the plain C function f. */
+#define RX_FN_STATIC(f) { { RX_REFCOUNT_IMMORTAL, RX_TYPE_FN, NULL }, (rx_code)(f), false }
+
+/* Wrap a function pointer received from C in a new function value (+1).
+ * A NULL pointer is a hard abort: a REOX function value is never absent, and
+ * calling it later would jump to address zero. */
+rx_fn* rx_fn_from_c(rx_code code);
 
 #ifdef __cplusplus
 }
