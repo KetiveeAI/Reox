@@ -1433,7 +1433,7 @@ impl Interpreter {
                     )))
                 }
             },
-            Expr::Action(params, _return_type, body, _) => {
+            Expr::Action(params, _return_type, body, _, _) => {
                 // Capture current environment for closure
                 let captured_env = self.env.scopes.clone();
                 Ok(Value::Closure {

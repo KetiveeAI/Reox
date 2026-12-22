@@ -222,18 +222,76 @@ b.on_click();
   a result, a struct field, an array element. Call it with `(...)`.
 - **The types must match exactly.** `fn(int) -> int` does not accept a
   `fn(i32) -> int`; there is no conversion between function types.
-- **An action does not capture.** Its body may use its own parameters and
-  locals and global declarations (functions, constants). Using a variable or
-  `self` from the function around it is a compile error:
-  `an action cannot use 'k' from the function around it`. Capturing closures
-  are a separate, later feature.
 - **Not supported yet**: an optional function type (`fn()?`), a `throws`
   function as a value, a generic function as a value, and a method as a
   value. Each is a compile error.
 
-In the generated C a function value is a plain C function pointer, and an
-`action` is a `static` C function. Nothing is allocated and nothing is
-reference counted.
+Example: `reox-lang/tests/spec/function_types.rx`.
+
+### Actions that capture
+
+An action may use the variables of the function around it, and `self`. It
+takes them **when it is created**, and keeps them for as long as the action
+itself is held.
+
+```reox
+fn make_adder(k: int) -> fn(int) -> int {
+    return action(x: int) -> int { return x + k; };   // keeps its own k
+}
+
+let add5 = make_adder(5);
+let n = add5(1);                                      // 6
+```
+
+- **A value is the action's own copy.** Numbers, `bool`, structs and
+  variants are copied. A change made to the variable afterwards is not seen
+  by the action, and the action cannot change its copy: `cannot change 'k'
+  inside an action: the action has its own copy of it`.
+- **A `ref struct` or layer is shared.** The action holds a reference to the
+  same object, so both sides see every change. Keep state that an action
+  changes in a `ref struct`:
+
+  ```reox
+  ref struct Counter { n: int  mut fn bump() { self.n = self.n + 1; } }
+
+  let mut c = Counter { n: 0 };
+  let tick = action() { c.bump(); };
+  tick();                                             // c.n is 1
+  ```
+
+- **A string, array or map is shared and read-only.** The action holds a
+  reference to it and can read it. Changing a captured array or map from
+  inside an action (`items.push(x)`, `items[0] = x`) is a compile error for
+  now; put the array in a `ref struct` and change it through that.
+- **`self` can be used** inside an action written in a method, as `self.x`
+  or by the bare field name. The same two rules apply to it.
+- **A `weak` variable stays weak.** An action holds every other reference
+  strongly, so an object that stores an action which uses that object keeps
+  itself alive for ever. Break the cycle with a weak variable:
+
+  ```reox
+  ref struct Panel {
+      title: string,
+      handlers: [fn() -> string]
+
+      mut fn install() {
+          weak let me = self;
+          self.handlers.push(action() -> string {
+              if let p = me { return p.title; }
+              return "gone";
+          });
+      }
+  }
+  ```
+
+- **Actions nest.** An action inside an action may use a variable of the
+  outermost function; both actions take it.
+
+In the generated C a function value is a pointer to a small reference
+counted object (`rx_fn`). A named function, and an action that uses nothing
+from around it, is a static object: nothing is allocated and nothing is
+counted. An action that captures is allocated where it is written, holds the
+captured values, and is freed, releasing them, when its last holder lets go.
 
 **Functions and C.** A function type can appear in an `extern fn`
 signature, in both directions, so REOX code can hand C a callback and take
@@ -245,12 +303,24 @@ extern fn c_each(count: int, cb: fn(int) -> int) -> int;
 let sum = c_each(4, action(x: int) -> int { return x * x; });
 ```
 
-C calls the function with C types, so a function type in an `extern fn`
-signature may only take and return numbers and `bool` (or return nothing).
-A string, array, struct or another function type there is a compile error.
-The same rule decides whether an `extern fn` itself can be used as a value.
+- C calls the function with C types, so a function type in an `extern fn`
+  signature may only take and return numbers and `bool` (or return
+  nothing). A string, array, struct or another function type there is a
+  compile error. The same rule decides whether an `extern fn` itself can be
+  used as a value.
+- C receives a bare code address, which has no room for captured values. So
+  the function given to an `extern fn` must be one the compiler can see
+  captures nothing: a named function, an action that uses nothing from
+  around it, a function C returned, or a `let` (not `let mut`) variable set
+  directly to one of those. Anything else — an action that captures, a
+  parameter, a field, an array element — is a compile error:
+  `'cb' may hold an action that uses variables from around it and cannot be
+  passed to extern fn 'c_each'`.
+- A function pointer returned by C becomes an ordinary function value. A
+  null pointer returned where the signature says `fn(...)` stops the program.
 
-Example: `reox-lang/tests/spec/function_types.rx`.
+Examples: `reox-lang/tests/spec/closures.rx`, `reox-lang/tests/arc/closures.rx`.
+
 
 ### Generics
 

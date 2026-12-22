@@ -346,3 +346,25 @@ void rx_weak_table_shutdown(void) {
     g_index_used = 0;
     g_free_head = RX_WEAK_NONE_INDEX;
 }
+
+/* ============================================================================
+ * Function values
+ * ============================================================================ */
+
+static void rx_fn_dealloc(void* p) {
+    rx_plat_free(p);
+}
+
+rx_fn* rx_fn_from_c(rx_code code) {
+    if (RX_UNLIKELY(!code)) {
+        rx_plat_abort("rx_fn_from_c: C returned a null function pointer");
+    }
+    rx_fn* f = (rx_fn*)rx_plat_alloc(sizeof(rx_fn));
+    if (RX_UNLIKELY(!f)) {
+        rx_plat_abort("rx_fn_from_c: out of memory");
+    }
+    rx_object_init(&f->header, RX_TYPE_FN, rx_fn_dealloc);
+    f->code = code;
+    f->captures = false;
+    return f;
+}

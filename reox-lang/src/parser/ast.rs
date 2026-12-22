@@ -275,7 +275,10 @@ pub enum Expr {
     // Range expressions
     Range(Box<Expr>, Box<Expr>, Span),             // start..end (inclusive)
     // Closure/lambda expression
-    Action(Vec<Param>, Option<Box<Type>>, Box<Block>, Span), // action (params) -> Type { body }
+    /// `action(params) -> Type { body }`. The list names the variables of
+    /// the function around it that the body uses (`self` included); the
+    /// type checker fills it in, the parser leaves it empty.
+    Action(Vec<Param>, Option<Box<Type>>, Box<Block>, Vec<String>, Span),
     /// `try f()`: call a throwing function and propagate its error
     Try(Box<Expr>, Span),
     /// `self` inside a method body
@@ -351,7 +354,7 @@ impl Expr {
             | Expr::Await(_, s)
             | Expr::Cast(_, _, s)
             | Expr::Range(_, _, s)
-            | Expr::Action(_, _, _, s)
+            | Expr::Action(_, _, _, _, s)
             | Expr::Try(_, s) => *s,
             | Expr::SelfRef(s)
             | Expr::Block(_, s)

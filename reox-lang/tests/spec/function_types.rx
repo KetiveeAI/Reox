@@ -1,7 +1,7 @@
 // reox-spec.md, "Function types": a function is a value of type
-// `fn(int) -> int`. A named function and an `action` both have that type and
-// compile to a plain C function pointer. An action does not capture: it uses
-// its own parameters and global declarations only.
+// `fn(int) -> int`. A named function and an `action` both have that type.
+// The actions here use their own parameters and global declarations only;
+// `closures.rx` shows actions that use variables from around them.
 
 const STEP: int = 10;
 

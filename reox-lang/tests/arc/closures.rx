@@ -1,0 +1,80 @@
+// An action that captures is an object: it retains the references it uses
+// when it is created and releases them when the last holder lets go of it.
+// A `weak` variable stays weak inside the action, which is how an object can
+// hold an action that refers back to it without keeping itself alive.
+// expect: hello reox!
+// expect: 2
+// expect: panel
+// expect: 3
+// expect: 410
+// expect: gone
+// expect: 12
+ref struct Counter {
+    n: int
+    mut fn bump() { self.n = self.n + 1; }
+}
+
+ref struct Panel {
+    title: string,
+    handlers: [fn() -> string]
+    mut fn install() {
+        // A strong `self` here would be a cycle: panel -> handlers -> action -> panel.
+        weak let me = self;
+        self.handlers.push(action() -> string {
+            if let p = me { return p.title; }
+            return "gone";
+        });
+    }
+    fn counter() -> fn() -> int {
+        return action() -> int { return self.handlers.len() + title.len() - 3; };
+    }
+}
+
+fn greeter(name: string) -> fn(string) -> string {
+    let greeting: string = "hello";
+    return action(mark: string) -> string { return greeting + " " + name + mark; };
+}
+
+fn squares() -> [fn() -> int] {
+    let mut out: [fn() -> int] = [];
+    for i in [0, 1, 2] {
+        out.push(action() -> int { return i * i; });
+    }
+    return out;
+}
+
+fn orphan() -> fn() -> string {
+    let mut p = Panel { title: "temp", handlers: [] };
+    p.install();
+    return p.handlers[0];
+}
+
+fn main() -> int {
+    let g = greeter("reox");
+    println(g("!"));
+
+    let mut c = Counter { n: 0 };
+    let tick = action() { c.bump(); };
+    tick();
+    tick();
+    println(c.n);
+
+    let mut main_panel = Panel { title: "panel", handlers: [] };
+    main_panel.install();
+    println(main_panel.handlers[0]());
+    println(main_panel.counter()());
+
+    let sq = squares();
+    println(sq[0]() + sq[1]() * 10 + sq[2]() * 100);
+
+    // The panel is gone; the action it left behind sees that.
+    let late = orphan();
+    println(late());
+
+    let base: int = 3;
+    let scale = action() -> fn(int) -> int {
+        return action(x: int) -> int { return x * base; };
+    };
+    println(scale()(4));
+    return 0;
+}

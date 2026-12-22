@@ -22,6 +22,7 @@ pub(crate) enum SiteKind {
     Ident,
     Member,
     StructLit,
+    Action,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,6 +58,8 @@ pub(crate) enum Resolution {
     /// A match expression: the scrutinee and result types codegen needs, and
     /// every arm's pattern with variant cases resolved.
     Match { scrutinee: Option<Type>, result: Option<Type>, patterns: Vec<Pattern> },
+    /// An action: the variables of the function around it that its body uses.
+    Captures(Vec<String>),
 }
 
 pub(crate) type Resolutions = HashMap<SiteKey, Resolution>;
@@ -288,10 +291,14 @@ impl<'a> Lowerer<'a> {
             Expr::Cast(x, t, s) => Expr::Cast(Box::new(self.expr(x)), self.ty(t), *s),
             Expr::Try(x, s) => Expr::Try(Box::new(self.expr(x)), *s),
             Expr::Range(a, b, s) => Expr::Range(Box::new(self.expr(a)), Box::new(self.expr(b)), *s),
-            Expr::Action(params, ret, body, s) => Expr::Action(
+            Expr::Action(params, ret, body, captures, s) => Expr::Action(
                 self.params(params),
                 ret.as_ref().map(|t| Box::new(self.ty(t))),
                 Box::new(self.block(body)),
+                match self.res.get(&SiteKey::new(SiteKind::Action, *s)) {
+                    Some(Resolution::Captures(names)) => names.clone(),
+                    _ => captures.clone(),
+                },
                 *s,
             ),
         }
