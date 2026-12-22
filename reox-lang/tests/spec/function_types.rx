@@ -1,0 +1,80 @@
+// reox-spec.md, "Function types": a function is a value of type
+// `fn(int) -> int`. A named function and an `action` both have that type and
+// compile to a plain C function pointer. An action does not capture: it uses
+// its own parameters and global declarations only.
+
+const STEP: int = 10;
+
+struct Button {
+    label: string,
+    on_click: fn(int) -> int
+}
+
+fn twice(x: int) -> int {
+    return x * 2;
+}
+
+fn shout(s: string) -> string {
+    return s + "!";
+}
+
+fn apply(f: fn(int) -> int, v: int) -> int {
+    return f(v);
+}
+
+fn pick(big: bool) -> fn(int) -> int {
+    if big {
+        return twice;
+    }
+    return action(x: int) -> int {
+        return x + STEP;
+    };
+}
+
+fn hello() {
+    println("hello");
+}
+
+fn total(values: [int], each: fn(int) -> int) -> int {
+    let mut sum: int = 0;
+    let mut i: int = 0;
+    while i < values.len() {
+        sum = sum + each(values[i]);
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn main() {
+    let f = twice;
+    println(f(4));
+    println(apply(twice, 5));
+    println(apply(action(x: int) -> int {
+        return x - 1;
+    }, 5));
+
+    let g: fn(string) -> string = shout;
+    println(g("hi"));
+
+    let b = Button { label: "ok", on_click: twice };
+    println(b.on_click(21));
+
+    println(pick(true)(3));
+    println(pick(false)(3));
+
+    let h: fn() = hello;
+    h();
+    let run = action {
+        println("ran");
+    };
+    run();
+
+    let ops: [fn(int) -> int] = [twice, pick(false)];
+    println(ops[0](10) + ops[1](10));
+
+    let mut current: fn(int) -> int = twice;
+    current = pick(false);
+    println(current(1));
+
+    println(total([1, 2, 3], twice));
+}

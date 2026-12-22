@@ -15,6 +15,8 @@ pub enum Value {
     Struct { name: String, fields: HashMap<String, Value> },
     NativeAction(NativeFn),
     Closure { params: Vec<Param>, body: Block, env: Vec<HashMap<String, Value>> },
+    /// A declared function used as a value, by name.
+    Function(String),
     Variant { type_name: String, case_name: String, payload: Vec<Value> },
 }
 
@@ -35,6 +37,7 @@ impl PartialEq for Value {
             }
             (Value::Struct { name, fields }, Value::Struct { name: n2, fields: f2 }) => name == n2 && fields == f2,
             (Value::NativeAction(a), Value::NativeAction(b)) => std::ptr::fn_addr_eq(*a, *b),
+            (Value::Function(a), Value::Function(b)) => a == b,
             (
                 Value::Variant { type_name, case_name, payload },
                 Value::Variant { type_name: t2, case_name: c2, payload: p2 },
@@ -53,7 +56,8 @@ impl Value {
                      Value::Float(_) => "float", Value::String(_) => "string", Value::Array(_) => "array",
                      Value::Map(_) => "map", Value::Color {..} => "color",
                      Value::Struct {..} => "struct", Value::NativeAction(_) => "native",
-                     Value::Closure {..} => "closure", Value::Variant {..} => "variant" }
+                     Value::Closure {..} => "closure", Value::Function(_) => "function",
+                     Value::Variant {..} => "variant" }
     }
 }
 
@@ -69,6 +73,7 @@ impl std::fmt::Display for Value {
             Value::Struct{name,..} => write!(f, "<{}>", name),
             Value::NativeAction(_) => write!(f, "<native>"),
             Value::Closure {..} => write!(f, "<closure>"),
+            Value::Function(name) => write!(f, "<fn {}>", name),
             Value::Variant { type_name, case_name, payload } => {
                 write!(f, "{}.{}", type_name, case_name)?;
                 if !payload.is_empty() {
@@ -885,6 +890,14 @@ impl Interpreter {
         self.take_return(r)
     }
 
+    /// Call the declared function a `Value::Function` names.
+    fn call_function_value(&mut self, name: &str, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        match self.functions.get(name).cloned() {
+            Some(f) => self.call(&f, args),
+            None => Err(RuntimeError::new(format!("function '{}' is not defined", name))),
+        }
+    }
+
     /// Call a method with `self` bound to `receiver`. Returns the result and
     /// the receiver as it is after the call, so callers can write mutations
     /// back to the place the receiver came from.
@@ -1203,7 +1216,12 @@ impl Interpreter {
                 Literal::String(s,_) => Value::String(s.clone()),
                 Literal::Bool(b,_) => Value::Bool(*b)
             }),
-            Expr::Identifier(n, _) => self.env.get(n).ok_or_else(|| RuntimeError::new(format!("undefined variable '{}'", n))),
+            Expr::Identifier(n, _) => match self.env.get(n) {
+                Some(v) => Ok(v),
+                // A declared function used as a value.
+                None if self.functions.contains_key(n) => Ok(Value::Function(n.clone())),
+                None => Err(RuntimeError::new(format!("undefined variable '{}'", n))),
+            },
             Expr::Binary(l, o, r, span) => {
                 let lv = self.expr(l)?;
                 let rv = self.expr(r)?;
@@ -1241,6 +1259,10 @@ impl Interpreter {
                             let vs = self.eval_args(a)?;
                             return self.call_closure(&params, &body, env, vs, *span);
                         }
+                        Some(Value::Function(name)) => {
+                            let vs = self.eval_args(a)?;
+                            return self.call_function_value(&name, vs);
+                        }
                         _ => {}
                     }
                     if let Some(f) = self.functions.get(n).cloned() {
@@ -1264,6 +1286,10 @@ impl Interpreter {
                     Value::Closure { params, body, env } => {
                         let vs = self.eval_args(a)?;
                         self.call_closure(&params, &body, env, vs, *span)
+                    }
+                    Value::Function(name) => {
+                        let vs = self.eval_args(a)?;
+                        self.call_function_value(&name, vs)
                     }
                     other => Err(RuntimeError::new(format!("{} is not callable", other.type_name())))
                 }

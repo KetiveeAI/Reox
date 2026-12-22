@@ -564,6 +564,28 @@ impl<'a> Parser<'a> {
 
     fn parse_type_inner(&mut self) -> Result<Type, ParseError> {
         match self.peek_kind().clone() {
+            // Function type: fn(int, string) -> bool. Without `->` the
+            // function returns nothing.
+            TokenKind::Fn => {
+                self.advance();
+                self.consume(&TokenKind::LParen, "expected '(' after 'fn' in a function type")?;
+                let mut params = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        params.push(self.parse_type()?);
+                        if !self.match_token(&[TokenKind::Comma]) {
+                            break;
+                        }
+                    }
+                }
+                self.consume(&TokenKind::RParen, "expected ')' after the parameter types of a function type")?;
+                let ret = if self.match_token(&[TokenKind::Arrow]) {
+                    self.parse_type()?
+                } else {
+                    Type::Void
+                };
+                Ok(Type::Function(params, Box::new(ret)))
+            }
             TokenKind::Int => {
                 self.advance();
                 Ok(Type::Int)
@@ -1294,6 +1316,29 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expression()?;
                 self.consume(&TokenKind::RParen, "expected ')'")?;
                 Ok(expr)
+            }
+            // Function value written in place:
+            //   action(x: int) -> int { return x + 1; }
+            //   action { ... }            no parameters, returns nothing
+            TokenKind::Action => {
+                self.advance();
+                let params = if self.match_token(&[TokenKind::LParen]) {
+                    let params = self.parse_param_list()?;
+                    self.consume(&TokenKind::RParen, "expected ')' after the parameters of an action")?;
+                    params
+                } else {
+                    Vec::new()
+                };
+                let return_type = if self.match_token(&[TokenKind::Arrow]) {
+                    Some(Box::new(self.parse_type()?))
+                } else {
+                    None
+                };
+                if !self.check(&TokenKind::LBrace) {
+                    return Err(self.error_here("expected '{' to start the body of an action"));
+                }
+                let body = self.parse_block()?;
+                Ok(Expr::Action(params, return_type, Box::new(body), token.span))
             }
             TokenKind::LBracket => {
                 self.advance();

@@ -420,6 +420,22 @@ impl SymbolTable {
         Ok(())
     }
 
+    /// Number of open scopes; the global scope is 1.
+    pub fn depth(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// Look up a symbol and the index of the scope that declares it
+    /// (0 is the global scope).
+    pub fn lookup_with_scope(&self, name: &str) -> Option<(usize, &Symbol)> {
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(sym) = scope.symbols.get(name) {
+                return Some((index, sym));
+            }
+        }
+        None
+    }
+
     /// Look up a symbol by name (searches all scopes)
     pub fn lookup(&self, name: &str) -> Option<&Symbol> {
         for scope in self.scopes.iter().rev() {

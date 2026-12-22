@@ -27,6 +27,7 @@ pub fn type_of(val: &Value) -> String {
         Value::Struct { name, .. } => format!("struct:{}", name),
         Value::NativeAction { .. } => "action".to_string(),
         Value::Closure { .. } => "closure".to_string(),
+        Value::Function(_) => "function".to_string(),
         Value::Variant { type_name, case_name, .. } => format!("{}::{}", type_name, case_name),
     }
 }
