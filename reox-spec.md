@@ -429,6 +429,11 @@ Every file is a module named after its stem. `pub` controls what other
 files may use; using a private item, or an item of a module the file does
 not import, is a diagnostic with a hint. Import cycles are reported.
 
+An import is searched for next to the importing file, next to the entry
+file, in each directory given with `reoxc -I <dir>` (or listed in
+`REOX_IMPORT_PATH`, separated like `PATH`), and last in the standard library.
+An SDK ships its own modules in such a directory.
+
 ### AI Integration
 
 ```reox

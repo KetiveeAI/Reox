@@ -102,6 +102,41 @@ pub struct LoadError {
     pub sources: SourceMap,
 }
 
+/// Environment variable with extra import directories, separated like `PATH`.
+pub const IMPORT_PATH_ENV: &str = "REOX_IMPORT_PATH";
+
+static IMPORT_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Add a directory that imports are searched in (`reoxc -I <dir>`), after the
+/// importing file's directory and the entry file's directory and before the
+/// standard library. An SDK keeps its own modules in such a directory.
+pub fn add_import_dir(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("import path '{}' is not a directory", dir.display()));
+    }
+    let mut dirs = IMPORT_DIRS.lock().map_err(|_| "import path list is unusable".to_string())?;
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.to_path_buf());
+    }
+    Ok(())
+}
+
+/// Extra import directories: those given with `-I`, then `REOX_IMPORT_PATH`.
+pub fn import_dirs() -> Vec<PathBuf> {
+    let mut dirs = match IMPORT_DIRS.lock() {
+        Ok(dirs) => dirs.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    if let Some(value) = std::env::var_os(IMPORT_PATH_ENV) {
+        for dir in std::env::split_paths(&value) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
 /// Directories searched for standard library modules, in order.
 pub fn stdlib_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -316,6 +351,7 @@ fn resolve_module(segments: &[String], importer_dir: &Path, entry_dir: &Path, se
     if entry_dir != importer_dir {
         bases.push(entry_dir.to_path_buf());
     }
+    bases.extend(import_dirs());
     bases.extend(stdlib_dirs());
     for base in bases {
         for ext in EXTENSIONS {
@@ -387,6 +423,20 @@ mod tests {
         assert_eq!(program.sources.files.len(), 4, "{:?}", program.modules.names);
         assert_eq!(program.modules.name(0), "main");
         assert!(program.modules.names.contains(&"prelude".to_string()));
+    }
+
+    #[test]
+    fn an_added_import_directory_is_searched() {
+        let dir = temp_dir("import_dir_main");
+        let sdk = temp_dir("import_dir_sdk");
+        write(&sdk, "sdkmod_for_test.rx", "pub fn from_sdk() -> int { return 7; }");
+        let main = write(&dir, "main.rx", "import sdkmod_for_test;\nfn main() -> int { return from_sdk(); }");
+        assert!(load_program(&main).is_err(), "found without the import directory");
+        add_import_dir(&sdk).unwrap();
+        let program = load_program(&main).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
+        assert!(program.modules.names.contains(&"sdkmod_for_test".to_string()));
+        let missing = sdk.join("not_here");
+        assert_eq!(add_import_dir(&missing).unwrap_err(), format!("import path '{}' is not a directory", missing.display()));
     }
 
     #[test]

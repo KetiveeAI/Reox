@@ -257,6 +257,16 @@ fn parse_compile_args(args: &[String]) -> Result<Args, String> {
                 }
                 runtime_path = Some(args[i].clone());
             }
+            "-I" | "--import-path" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("expected a directory after {}", arg));
+                }
+                modules::add_import_dir(std::path::Path::new(&args[i]))?;
+            }
+            other if other.starts_with("-I") && other.len() > 2 => {
+                modules::add_import_dir(std::path::Path::new(&other[2..]))?;
+            }
             "--run" | "-r" => run = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
@@ -406,6 +416,8 @@ pub fn print_usage() {
     println!();
     println!("  Other:");
     println!("    --runtime <PATH>       Path to runtime library");
+    println!("    -I, --import-path <DIR>  Also search DIR for imported modules (repeatable;");
+    println!("                           REOX_IMPORT_PATH adds more, separated like PATH)");
     println!("    --run, -r              Run immediately (interpreter mode)");
     println!("    -v, --verbose          Verbose output");
     println!("    -h, --help             Print help information");
