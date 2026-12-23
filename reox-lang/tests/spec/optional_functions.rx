@@ -1,0 +1,40 @@
+// reox-spec.md, "Function types": an optional function, `(fn(int) -> int)?`,
+// is a function or nil. A signal of a layer is one.
+fn twice(x: int) -> int {
+    return x * 2;
+}
+fn pick(flag: bool) -> (fn(int) -> int)? {
+    if flag {
+        return twice;
+    }
+    return nil;
+}
+fn apply(f: (fn(int) -> int)?, x: int) -> int {
+    if let g = f {
+        return g(x);
+    }
+    return -1;
+}
+ref struct Holder { cb: (fn(int) -> int)? }
+fn main() {
+    let k = 10;
+    let a: (fn(int) -> int)? = action(x: int) -> int {
+        return x + k;
+    };
+    let b: (fn(int) -> int)? = nil;
+    println(str(apply(a, 1)) + " " + str(apply(b, 1)) + " " + str(apply(pick(true), 4)) + " " + str(apply(pick(false), 4)));
+    println(str(a == nil) + " " + str(b == nil));
+    let mut h = Holder { cb: a };
+    h.cb = nil;
+    println(str(apply(h.cb, 2)));
+    h.cb = twice;
+    println(str(apply(h.cb, 2)));
+    let list: [(fn(int) -> int)?] = [a, nil, twice];
+    let mut i = 0;
+    while i < 3 {
+        println(str(apply(list[i], 7)));
+        i = i + 1;
+    }
+    let d = b ?? twice;
+    println(str(d(8)));
+}

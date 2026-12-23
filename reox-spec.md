@@ -39,8 +39,8 @@
 | `extension` (type ext)            | Done            | Done      | Done    | Done        |
 | `layer` (UI component)            | Done            | Done      | Done    | Done        |
 | `panel` (window)                  | Done            | Done      | Done    | Done        |
-| `@Bind` (reactive state)          | Done            | As `let`  | As `let`| As `let`    |
-| `signal`/`emit`                   | Done            | -         | Partial | -           |
+| `@Bind` (change tracking)         | Done            | Done      | Done    | As `let`    |
+| `signal`/`emit`                   | Done            | Done      | Done    | Partial     |
 | `const`/`static`                  | Done            | Done      | Done    | Done        |
 | `typealias`                       | Done            | Done      | Done    | Done        |
 | `pub` visibility (across files)   | Done            | Done      | -       | -           |
@@ -222,11 +222,17 @@ b.on_click();
   a result, a struct field, an array element. Call it with `(...)`.
 - **The types must match exactly.** `fn(int) -> int` does not accept a
   `fn(i32) -> int`; there is no conversion between function types.
-- **Not supported yet**: an optional function type (`fn()?`), a `throws`
-  function as a value, a generic function as a value, and a method as a
-  value. Each is a compile error.
+- **An optional function is a function or `nil`**: `fn(int)?`. Use it like
+  any optional (`if let`, `??`, `== nil`); it cannot be called before it is
+  unwrapped. When the function returns something, put the function type in
+  parentheses: `(fn(int) -> int)?` is an optional function, while
+  `fn(int) -> int?` is a function that returns an optional. An optional
+  function cannot be used in the signature of an `extern fn`.
+- **Not supported yet**: a `throws` function as a value, a generic function
+  as a value, and a method as a value. Each is a compile error.
 
-Example: `reox-lang/tests/spec/function_types.rx`.
+Examples: `reox-lang/tests/spec/function_types.rx`,
+`reox-lang/tests/spec/optional_functions.rx`.
 
 ### Actions that capture
 
@@ -258,6 +264,10 @@ let n = add5(1);                                      // 6
   let tick = action() { c.bump(); };
   tick();                                             // c.n is 1
   ```
+
+  Inside a method of a `ref struct` or layer, an action may change `self`
+  even when the method is not a `mut fn`: the object is shared, and the
+  action runs after the method has returned.
 
 - **A string, array or map is shared and read-only.** The action holds a
   reference to it and can read it. Changing a captured array or map from
@@ -341,28 +351,56 @@ and from the expected type.
 
 ### Layer — UI Component
 
-Test: `reox-lang/tests/spec/layer_button.rx` (links against the runtime's
-`button_view`, `button_set_style` and theme colors from `import prelude;`).
+A layer is a shared object (like a `ref struct`) that holds the state of one
+part of the user interface.
+
+Tests: `reox-lang/tests/spec/layer_signals.rx` and
+`reox-lang/tests/spec/layer_button.rx` (the second links against the
+runtime's `button_view`, `button_set_style` and theme colors from
+`import prelude;`).
 
 ```reox
-import prelude;
+layer Counter {
+    @Bind let n: int = 5;          // a write is counted as a change
+    let step: int = 2;             // default: used when a literal leaves it out
+    let taps: int;                 // no default: zero
 
-layer MyButton {
-    @Bind let pressed: bool = false;
-    let label: string;
+    signal changed: int;           // a handler the owner sets, with a payload
+    signal cleared;                // a handler without a payload
 
-    signal on_click: int;
-
-    fn body() -> View {
-        let btn = button_view(label);
-        button_set_style(btn, color_primary(), color_secondary(), color_accent());
-        return btn;
+    mut fn bump() {
+        self.n = self.n + self.step;
+        emit changed(self.n);
     }
 }
 
-let button = MyButton { pressed: false, label: "Press me" };
-let view: View = button.body();
+let mut c = Counter { step: 3 };   // n is 5
+c.changed = action(v: int) { println(str(v)); };
+c.bump();                          // prints 8
 ```
+
+- **Field defaults.** `let name: T = constant;` gives the value a layer
+  literal uses when it leaves the field out. The constant is a number, a
+  string, `true`, `false` or `nil`. A field without a default is zero
+  (`0`, `false`, `nil`).
+- **Signals.** `signal name: T;` declares a field of type `fn(T)?`
+  (`signal name;` gives `fn()?`). Whoever holds the layer sets it:
+  `layer.name = action(v: T) { ... };`, or `nil` to remove the handler.
+  `emit name(value);` calls the handler when one is set and does nothing
+  otherwise. `emit` is only allowed inside the layer that declares the
+  signal.
+- **`@Bind` fields.** Every write to a `@Bind` field (`=`, `+=`, `++`, from
+  inside or outside the layer) first calls `rx_bind_changed()` in the
+  runtime. A user interface library calls `rx_bind_take_changed()` after an
+  event handler has returned, and builds the interface again when it
+  answers true. Writes to other fields are not counted.
+- **`body`.** A layer with `@Bind` fields cannot declare `mut fn body`:
+  `body` describes the interface from the state and runs again after every
+  change, so it must not change the layer. Actions created in `body` may
+  (see "Actions that capture").
+- **Interpreter.** Defaults and signals work in the interpreter. It keeps
+  no change count, and it still copies a layer where compiled code shares
+  it, so a change made by an action is only seen in compiled code.
 
 ### Panel — Window
 

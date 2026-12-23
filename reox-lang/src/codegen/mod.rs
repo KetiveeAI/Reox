@@ -25,7 +25,7 @@ use crate::parser::{
 };
 use crate::cli::Target;
 use crate::lexer::Span;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 /// Code generation error, located by a source span when one is known
@@ -236,6 +236,12 @@ pub struct CodeGen {
 
     // Declarations
     structs: HashMap<String, StructC>,
+    /// `@Bind` fields as (layer, field): a store to one is counted with
+    /// `rx_bind_changed()`.
+    bind_fields: HashSet<(String, String)>,
+    /// Layer field defaults as (layer, field) -> constant: used where a
+    /// layer literal leaves the field out.
+    field_defaults: HashMap<(String, String), Expr>,
     fns: HashMap<String, FnSig>,
     globals: HashMap<String, CType>,
     aliases: HashMap<String, CType>,
@@ -281,6 +287,8 @@ impl CodeGen {
             action_values: Vec::new(),
             expr_depth: 0,
             structs: HashMap::new(),
+            bind_fields: HashSet::new(),
+            field_defaults: HashMap::new(),
             fns: HashMap::new(),
             globals: HashMap::new(),
             aliases: HashMap::new(),
@@ -1097,6 +1105,14 @@ impl CodeGen {
                 Decl::Layer(l) => {
                     let fields = l.fields.iter().map(|f| (f.name.clone(), self.ctype(&f.ty), f.is_weak)).collect();
                     self.structs.insert(l.name.clone(), StructC::plain(true, fields));
+                    for f in &l.fields {
+                        if f.is_bind {
+                            self.bind_fields.insert((l.name.clone(), f.name.clone()));
+                        }
+                        if let Some(default) = &f.default {
+                            self.field_defaults.insert((l.name.clone(), f.name.clone()), default.clone());
+                        }
+                    }
                 }
                 Decl::Variant(v) => {
                     let cases = v.cases.iter().map(|c| {
@@ -1525,10 +1541,6 @@ impl CodeGen {
                 let c_type = self.type_to_c(&field.ty);
                 self.emit_line(&format!("{} {};", c_type, field.name));
             }
-        }
-        // Signal callback slots
-        for signal in &l.signals {
-            self.emit_line(&format!("void (*{})(void*);", signal.name));
         }
         self.dedent();
         self.emit_line("};");
@@ -2972,7 +2984,41 @@ impl CodeGen {
         Ok(())
     }
 
+    /// Whether `place` is a `@Bind` field of a layer.
+    fn is_bind_place(&mut self, place: &Expr) -> bool {
+        if self.bind_fields.is_empty() {
+            return false;
+        }
+        match place {
+            Expr::Member(obj, field, _) => match self.infer_type(obj) {
+                CType::Ref(layer) => self.bind_fields.contains(&(layer, field.clone())),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn gen_expr_inner(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<bool, CodegenError> {
+        // A store to a `@Bind` field is counted first, then done: the user
+        // interface reads the count after the running handler has returned.
+        let stored = match expr {
+            Expr::Assign(place, _, _) | Expr::CompoundAssign(place, _, _, _)
+            | Expr::PreIncrement(place, _) | Expr::PreDecrement(place, _)
+            | Expr::PostIncrement(place, _) | Expr::PostDecrement(place, _) => Some(place),
+            _ => None,
+        };
+        if let Some(place) = stored {
+            if self.is_bind_place(place) {
+                self.emit("(rx_bind_changed(), ");
+                let owned = self.gen_expr_plain(expr, expected)?;
+                self.emit(")");
+                return Ok(owned);
+            }
+        }
+        self.gen_expr_plain(expr, expected)
+    }
+
+    fn gen_expr_plain(&mut self, expr: &Expr, expected: Option<&CType>) -> Result<bool, CodegenError> {
         match expr {
             Expr::Literal(lit) => {
                 self.gen_literal(lit);
@@ -3667,6 +3713,10 @@ impl CodeGen {
                         self.gen_expr_borrowed(value, Some(&inner))?;
                     }
                     Some((_, value)) => self.gen_expr_owned(value, ty)?,
+                    None if self.field_defaults.contains_key(&(name.to_string(), field_name.clone())) => {
+                        let default = self.field_defaults[&(name.to_string(), field_name.clone())].clone();
+                        self.gen_expr_owned(&default, ty)?;
+                    }
                     None => {
                         let zero = if *weak { "NULL".to_string() } else { self.zero_value(ty) };
                         self.emit(&zero);

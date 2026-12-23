@@ -226,6 +226,10 @@ impl ResolvedType {
                 let params_str: Vec<String> = params.iter().map(|p| p.display_name()).collect();
                 format!("fn({}) -> {}", params_str.join(", "), ret.display_name())
             }
+            // `fn(int) -> int?` would read as a function that returns an optional.
+            ResolvedType::Optional(inner) if matches!(inner.as_ref(), ResolvedType::Function { .. }) => {
+                format!("({})?", inner.display_name())
+            }
             ResolvedType::Optional(inner) => format!("{}?", inner.display_name()),
             ResolvedType::Map(key, val) => format!("Map<{}, {}>", key.display_name(), val.display_name()),
             ResolvedType::Tuple(elems) => {

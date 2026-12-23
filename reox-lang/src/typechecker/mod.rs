@@ -468,13 +468,6 @@ impl TypeChecker {
             Type::Array(inner) => ResolvedType::Array(Box::new(self.resolve_parser_type(inner, span))),
             Type::Optional(inner) => {
                 let inner = self.resolve_parser_type(inner, span);
-                if matches!(self.resolve_type(&inner), ResolvedType::Function { .. }) {
-                    self.errors.push(TypeError::new(
-                        format!("an optional of the function type '{}' is not supported yet", inner.display_name()),
-                        span,
-                    ));
-                    return ResolvedType::Error;
-                }
                 ResolvedType::Optional(Box::new(inner))
             }
             Type::Function(params, ret) => ResolvedType::Function {
@@ -1208,6 +1201,11 @@ impl TypeChecker {
                         ).with_hint("keep state that an action changes in a 'ref struct'".to_string()));
                         return;
                     }
+                    // A layer or `ref struct` is shared, and the action
+                    // runs after the method that made it has returned: it
+                    // may change the object whether or not that method is
+                    // a `mut fn`.
+                    return;
                 }
                 match ctx {
                     Some(ctx) if !ctx.is_mut => self.errors.push(TypeError::new(
@@ -1982,6 +1980,32 @@ impl TypeChecker {
             .map(|f| (f.name.clone(), self.resolve_parser_type(&f.ty, &f.span)))
             .collect();
         self.register_nominal(&l.name, TypeKind::Layer, fields, &l.span);
+        for f in &l.fields {
+            let Some(default) = &f.default else { continue };
+            let field_ty = self.resolve_parser_type(&f.ty, &f.span);
+            let value_ty = self.infer_expecting(default, Some(&field_ty));
+            if !field_ty.is_assignable_from(&value_ty) {
+                self.errors.push(TypeError::new(
+                    format!(
+                        "the default of field '{}' is '{}', but the field is '{}'",
+                        f.name,
+                        value_ty.display_name(),
+                        field_ty.display_name()
+                    ),
+                    &default.span(),
+                ));
+            }
+        }
+        // `body` describes the user interface from the layer's state. It
+        // runs again after every change, so it must not make one itself.
+        for m in &l.methods {
+            if m.name == "body" && m.is_mut && l.fields.iter().any(|f| f.is_bind) {
+                self.errors.push(TypeError::new(
+                    format!("'body' of layer '{}' cannot be a 'mut fn': it must not change the layer", l.name),
+                    &m.span,
+                ).with_hint("change '@Bind' fields in an action or in another method".to_string()));
+            }
+        }
         let _ = self.symbols.define(Symbol {
             name: l.name.clone(),
             ty: ResolvedType::Struct(l.name.clone()),
@@ -2128,6 +2152,14 @@ impl TypeChecker {
         // the REOX side, so a callback may only use numbers and bool.
         for ty in params.iter().chain(std::iter::once(&ret)) {
             let resolved = self.resolve_type(ty);
+            if let ResolvedType::Optional(inner) = &resolved {
+                if matches!(self.resolve_type(inner), ResolvedType::Function { .. }) {
+                    self.errors.push(TypeError::new(
+                        format!("optional function type '{}' cannot be used in the signature of extern fn '{}'", ty.display_name(), e.name),
+                        &e.span,
+                    ).with_hint("C takes a function that is always there; declare the parameter without '?'".to_string()));
+                }
+            }
             if let ResolvedType::Function { .. } = &resolved {
                 if !self.is_c_plain_function(&resolved) {
                     self.errors.push(TypeError::new(
