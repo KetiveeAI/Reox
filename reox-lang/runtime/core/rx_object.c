@@ -368,3 +368,25 @@ rx_fn* rx_fn_from_c(rx_code code) {
     f->captures = false;
     return f;
 }
+
+/* ------------------------------------------------------------------ */
+/* @Bind change tracking                                               */
+/* ------------------------------------------------------------------ */
+
+static bool g_bind_changed = false;
+static int64_t g_bind_change_count = 0;
+
+void rx_bind_changed(void) {
+    g_bind_changed = true;
+    if (g_bind_change_count < INT64_MAX) g_bind_change_count++;
+}
+
+bool rx_bind_take_changed(void) {
+    bool changed = g_bind_changed;
+    g_bind_changed = false;
+    return changed;
+}
+
+int64_t rx_bind_change_count(void) {
+    return g_bind_change_count;
+}

@@ -1,0 +1,70 @@
+// reox-spec.md, "Layer - UI Component": field defaults, signals with `emit`,
+// and `@Bind` fields whose writes are counted for the user interface.
+extern fn rx_bind_take_changed() -> bool;
+extern fn rx_bind_change_count() -> int;
+
+layer Counter {
+    @Bind let n: int = 5;
+    @Bind let title: string = "count";
+    let step: int = 2;
+    let taps: int;
+
+    signal changed: int;
+    signal cleared;
+
+    mut fn bump() {
+        self.n = self.n + self.step;
+        emit changed(self.n);
+    }
+
+    mut fn clear() {
+        n = 0;
+        self.taps += 1;
+        emit cleared;
+    }
+
+    // Not a `mut fn`: the action it returns may still change the layer,
+    // because a layer is shared and the action runs later.
+    fn bumper() -> fn() {
+        return action() {
+            self.bump();
+        };
+    }
+}
+
+fn main() {
+    let mut c = Counter { step: 3 };
+    println(c.title + " " + str(c.n) + " " + str(c.step) + " " + str(c.taps));
+
+    // No handler is set yet: `emit` does nothing.
+    c.bump();
+    println(str(c.n));
+
+    c.changed = action(v: int) {
+        println("changed " + str(v));
+    };
+    c.cleared = action() {
+        println("cleared");
+    };
+    c.bump();
+
+    let tap = c.bumper();
+    tap();
+
+    c.changed = nil;
+    c.n += 1;
+    c.n++;
+    c.title = "total";
+    c.clear();
+    println(c.title + " " + str(c.n) + " " + str(c.taps));
+
+    // Six stores went to `n`, one to `title`; `step` and `taps` are not bound.
+    println(str(rx_bind_change_count()));
+    let first = rx_bind_take_changed();
+    let second = rx_bind_take_changed();
+    println(str(first) + " " + str(second));
+    c.taps += 1;
+    println(str(rx_bind_take_changed()));
+    c.n = 9;
+    println(str(rx_bind_take_changed()));
+}

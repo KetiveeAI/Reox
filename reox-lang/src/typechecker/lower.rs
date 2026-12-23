@@ -128,7 +128,7 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(crate) fn fields(&self, fields: &[Field]) -> Vec<Field> {
-        fields.iter().map(|f| Field { name: f.name.clone(), ty: self.ty(&f.ty), is_weak: f.is_weak, span: f.span }).collect()
+        fields.iter().map(|f| Field { name: f.name.clone(), ty: self.ty(&f.ty), is_weak: f.is_weak, is_bind: f.is_bind, default: f.default.clone(), span: f.span }).collect()
     }
 
     fn params(&self, params: &[Param]) -> Vec<Param> {

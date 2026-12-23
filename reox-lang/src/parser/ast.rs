@@ -88,6 +88,12 @@ pub struct Field {
     pub ty: Type,
     /// `weak name: T`: a non-owning reference that reads as `T?`.
     pub is_weak: bool,
+    /// `@Bind let name: T`: a layer field whose writes are counted as a
+    /// change of the user interface (`rx_bind_changed`).
+    pub is_bind: bool,
+    /// `let name: T = constant`: the value a layer literal uses when it
+    /// leaves the field out. Only literal constants are accepted.
+    pub default: Option<Expr>,
     pub span: Span,
 }
 

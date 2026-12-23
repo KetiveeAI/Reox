@@ -87,6 +87,18 @@ void rx_clear(void** slot);
  * Unlike rx_assign the new value is not retained. */
 void rx_store(void** slot, void* owned_value);
 
+/*
+ * Change tracking for `@Bind` layer fields. The compiler calls
+ * rx_bind_changed() before every store to such a field. A user interface
+ * library calls rx_bind_take_changed() once the running event handler has
+ * returned: true when at least one store happened since the last call, and
+ * the mark is cleared. rx_bind_change_count() is the number of stores since
+ * the program started, as a REOX `int` (for tests and logs).
+ */
+void rx_bind_changed(void);
+bool rx_bind_take_changed(void);
+int64_t rx_bind_change_count(void);
+
 /* ============================================================================
  * Weak references
  *

@@ -65,11 +65,15 @@ pub struct Parser<'a> {
     /// Set when a `>>` token closed one generic argument list and its second
     /// `>` is still owed to the enclosing list (`Box<Box<int>>`).
     pending_gt: bool,
+    /// Signals fired by `emit` in the layer body being parsed, with where:
+    /// checked against the layer's declared signals when its body ends.
+    /// `None` outside a layer.
+    layer_emits: Option<Vec<(String, Span)>>,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, current: 0, depth: 0, pending_gt: false }
+        Self { tokens, current: 0, depth: 0, pending_gt: false, layer_emits: None }
     }
 
     /// Consume the `>` that closes a generic parameter or argument list,
@@ -495,7 +499,7 @@ impl<'a> Parser<'a> {
         self.consume(&TokenKind::Colon, "expected ':' after field name")?;
         let ty = self.parse_type()?;
 
-        Ok(Field { name, ty, is_weak, span })
+        Ok(Field { name, ty, is_weak, is_bind: false, default: None, span })
     }
 
     fn parse_import_decl(&mut self) -> Result<ImportDecl, ParseError> {
@@ -564,6 +568,14 @@ impl<'a> Parser<'a> {
 
     fn parse_type_inner(&mut self) -> Result<Type, ParseError> {
         match self.peek_kind().clone() {
+            // Grouping: `(fn(int) -> int)?` is an optional function, where
+            // `fn(int) -> int?` is a function that returns an optional.
+            TokenKind::LParen => {
+                self.advance();
+                let inner = self.parse_type()?;
+                self.consume(&TokenKind::RParen, "expected ')' after the type in parentheses")?;
+                Ok(inner)
+            }
             // Function type: fn(int, string) -> bool. Without `->` the
             // function returns nothing.
             TokenKind::Fn => {
@@ -1560,7 +1572,7 @@ impl<'a> Parser<'a> {
             return self.parse_field();
         }
         let ty = self.parse_type()?;
-        Ok(Field { name: format!("_{}", index), ty, is_weak: false, span })
+        Ok(Field { name: format!("_{}", index), ty, is_weak: false, is_bind: false, default: None, span })
     }
 
     /// Parse: protocol Name { fn method(params) -> Type; ... }
@@ -1652,10 +1664,11 @@ impl<'a> Parser<'a> {
         let name = self.parse_identifier()?;
         self.consume(&TokenKind::LBrace, "expected '{' after layer name")?;
 
-        let mut fields = Vec::new();
-        let mut signals = Vec::new();
+        let mut fields: Vec<Field> = Vec::new();
+        let mut signals: Vec<SignalField> = Vec::new();
         let mut methods = Vec::new();
         let mut gestures = Vec::new();
+        let outer_emits = self.layer_emits.replace(Vec::new());
 
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
             match self.peek_kind() {
@@ -1669,6 +1682,18 @@ impl<'a> Parser<'a> {
                         None
                     };
                     self.consume(&TokenKind::Semicolon, "expected ';' after signal")?;
+                    // A signal is a field that holds the handler the owner
+                    // of the layer set, or nil: `fn(T)?` (`fn()?` without a
+                    // payload). `emit` calls it.
+                    let handler = Type::Function(payload_type.iter().cloned().collect(), Box::new(Type::Void));
+                    fields.push(Field {
+                        name: sig_name.clone(),
+                        ty: Type::Optional(Box::new(handler)),
+                        is_weak: false,
+                        is_bind: false,
+                        default: None,
+                        span: sig_span,
+                    });
                     signals.push(SignalField { name: sig_name, payload_type, span: sig_span });
                 }
                 TokenKind::OnTap | TokenKind::OnPan | TokenKind::OnSwipe
@@ -1710,14 +1735,12 @@ impl<'a> Parser<'a> {
                     methods.push(self.parse_method_decl()?);
                 }
                 TokenKind::Let | TokenKind::At => {
-                    // Fields declared with let or @Bind let
+                    // Fields declared with `let` or `@Bind let`
                     let is_bind = self.match_token(&[TokenKind::At]);
                     if is_bind {
-                        // Consume 'Bind' identifier after @
-                        if let TokenKind::Ident(id) = self.peek_kind().clone() {
-                            if id == "Bind" {
-                                self.advance();
-                            }
+                        match self.peek_kind().clone() {
+                            TokenKind::Ident(id) if id == "Bind" => { self.advance(); }
+                            _ => return Err(self.error_here("expected 'Bind' after '@'")),
                         }
                     }
                     self.consume(&TokenKind::Let, "expected 'let'")?;
@@ -1726,12 +1749,21 @@ impl<'a> Parser<'a> {
                     let field_name = self.parse_identifier()?;
                     self.consume(&TokenKind::Colon, "expected ':' after field name")?;
                     let field_ty = self.parse_type()?;
-                    // Skip optional initializer
-                    if self.match_token(&[TokenKind::Eq]) {
-                        self.parse_expression()?;
-                    }
+                    let default = if self.match_token(&[TokenKind::Eq]) {
+                        let value_span = self.peek().span;
+                        let value = self.parse_expression()?;
+                        if !Self::is_constant_default(&value) {
+                            return Err(ParseError::new(
+                                format!("the default of field '{}' must be a literal constant", field_name),
+                                value_span,
+                            ).with_hint("use a number, a string, true, false or nil; set anything else where the layer is created"));
+                        }
+                        Some(value)
+                    } else {
+                        None
+                    };
                     self.consume(&TokenKind::Semicolon, "expected ';'")?;
-                    fields.push(Field { name: field_name, ty: field_ty, is_weak: false, span: field_span });
+                    fields.push(Field { name: field_name, ty: field_ty, is_weak: false, is_bind, default, span: field_span });
                 }
                 _ => {
                     // Try as a regular field: name: type
@@ -1745,7 +1777,36 @@ impl<'a> Parser<'a> {
         }
 
         self.consume(&TokenKind::RBrace, "expected '}'")?;
+
+        let emits = std::mem::replace(&mut self.layer_emits, outer_emits).unwrap_or_default();
+        for (signal, at) in emits {
+            if !signals.iter().any(|s| s.name == signal) {
+                return Err(ParseError::new(format!("layer '{}' has no signal '{}'", name, signal), at)
+                    .with_hint(format!("declare it in the layer: signal {};", signal)));
+            }
+        }
+        for (i, field) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|f| f.name == field.name) {
+                return Err(ParseError::new(
+                    format!("layer '{}' declares '{}' more than once", name, field.name),
+                    field.span,
+                ));
+            }
+        }
         Ok(LayerDecl { name, fields, signals, methods, gestures, is_pub, span })
+    }
+
+    /// Whether `e` may be the default of a layer field: a literal, a
+    /// negated number or nil. Nothing that reads a name, so the value is the
+    /// same wherever the layer is created.
+    fn is_constant_default(e: &Expr) -> bool {
+        match e {
+            Expr::Literal(_) | Expr::Nil(_) => true,
+            Expr::Unary(UnaryOp::Neg, inner, _) => {
+                matches!(inner.as_ref(), Expr::Literal(Literal::Int(..)) | Expr::Literal(Literal::Float(..)))
+            }
+            _ => false,
+        }
     }
 
     /// Parse: panel Name { title: "...", size: (w, h), fn root() -> View { ... } }
@@ -1856,26 +1917,51 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse: emit signal_name(value);
+    /// Parse: `emit signal_name(value);` or `emit signal_name;`
+    ///
+    /// Allowed in a layer method. It calls the handler held in the signal's
+    /// field when one is set, and does nothing when the field is nil:
+    /// `if let handler = self.signal_name { handler(value); }`.
     fn parse_emit_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.peek().span;
         self.consume(&TokenKind::Emit, "expected 'emit'")?;
+        let signal_span = self.peek().span;
         let signal = self.parse_identifier()?;
 
         let value = if self.match_token(&[TokenKind::LParen]) {
-            let v = Some(self.parse_expression()?);
-            self.consume(&TokenKind::RParen, "expected ')'")?;
-            v
+            if self.check(&TokenKind::RParen) {
+                self.advance();
+                None
+            } else {
+                let v = Some(self.parse_expression()?);
+                self.consume(&TokenKind::RParen, "expected ')'")?;
+                v
+            }
         } else {
             None
         };
 
         self.consume(&TokenKind::Semicolon, "expected ';' after emit")?;
-        Ok(Stmt::Expr(Expr::Call(
-            Box::new(Expr::Identifier(format!("__emit_{}", signal), span)),
+        match self.layer_emits.as_mut() {
+            Some(emits) => emits.push((signal.clone(), signal_span)),
+            None => {
+                return Err(ParseError::new("'emit' is only allowed inside a layer", span)
+                    .with_hint("a signal belongs to the layer that declares it"));
+            }
+        }
+        const HANDLER: &str = "__rx_signal_handler";
+        let call = Expr::Call(
+            Box::new(Expr::Identifier(HANDLER.to_string(), span)),
             value.into_iter().collect(),
             span,
-        )))
+        );
+        Ok(Stmt::If(IfStmt {
+            condition: Expr::Member(Box::new(Expr::SelfRef(span)), signal, signal_span),
+            binding: Some(HANDLER.to_string()),
+            then_block: Block { statements: vec![Stmt::Expr(call)], span },
+            else_block: None,
+            span,
+        }))
     }
 
     /// Parse: @Bind let name: Type = value;
@@ -2501,28 +2587,59 @@ mod tests {
 
     #[test]
     fn test_parse_emit_stmt() {
-        let tokens = tokenize("fn main() { emit on_click(42); }").unwrap();
+        // `emit` calls the handler in the signal's field when one is set.
+        let tokens = tokenize("layer B { signal on_click: int; signal done; fn f() { emit on_click(42); emit done; } }").unwrap();
         let ast = parse(&tokens).unwrap();
-        match &ast.declarations[0] {
-            Decl::Function(f) => {
-                match &f.body.statements[0] {
-                    Stmt::Expr(e) => {
-                        // emit is lowered to a function call: __emit_on_click(42)
-                        match e {
-                            Expr::Call(callee, args, _) => {
-                                if let Expr::Identifier(name, _) = callee.as_ref() {
-                                    assert_eq!(name, "__emit_on_click");
-                                }
-                                assert_eq!(args.len(), 1);
-                            }
-                            _ => panic!("expected call expression from emit"),
-                        }
-                    }
-                    _ => panic!("expected expression statement"),
-                }
-            }
-            _ => panic!("expected function"),
+        let Decl::Layer(l) = &ast.declarations[0] else { panic!("expected layer") };
+        assert_eq!(l.signals.len(), 2);
+        // Each signal is also a field of type `fn(T)?`.
+        assert_eq!(l.fields[0].name, "on_click");
+        assert_eq!(l.fields[0].ty, Type::Optional(Box::new(Type::Function(vec![Type::Int], Box::new(Type::Void)))));
+        assert_eq!(l.fields[1].ty, Type::Optional(Box::new(Type::Function(vec![], Box::new(Type::Void)))));
+        for (i, args) in [(0, 1), (1, 0)] {
+            let Stmt::If(stmt) = &l.methods[0].body.statements[i] else { panic!("expected if let") };
+            assert!(stmt.binding.is_some());
+            assert!(matches!(&stmt.condition, Expr::Member(obj, _, _) if matches!(obj.as_ref(), Expr::SelfRef(_))));
+            let Stmt::Expr(Expr::Call(_, call_args, _)) = &stmt.then_block.statements[0] else { panic!("expected call") };
+            assert_eq!(call_args.len(), args);
         }
+    }
+
+    #[test]
+    fn test_emit_needs_a_layer_and_a_declared_signal() {
+        let tokens = tokenize("fn main() { emit on_click(42); }").unwrap();
+        let err = parse(&tokens).unwrap_err();
+        assert!(err.message.contains("'emit' is only allowed inside a layer"), "{}", err.message);
+        let tokens = tokenize("layer B { signal a; fn f() { emit b; } }").unwrap();
+        let err = parse(&tokens).unwrap_err();
+        assert!(err.message.contains("layer 'B' has no signal 'b'"), "{}", err.message);
+        let tokens = tokenize("layer B { signal a; let a: int; }").unwrap();
+        let err = parse(&tokens).unwrap_err();
+        assert!(err.message.contains("layer 'B' declares 'a' more than once"), "{}", err.message);
+    }
+
+    #[test]
+    fn test_layer_field_defaults_and_bind() {
+        let tokens = tokenize("layer C { @Bind let n: int = -3; let label: string = \"x\"; let plain: bool; }").unwrap();
+        let ast = parse(&tokens).unwrap();
+        let Decl::Layer(l) = &ast.declarations[0] else { panic!("expected layer") };
+        assert!(l.fields[0].is_bind && l.fields[0].default.is_some());
+        assert!(!l.fields[1].is_bind && l.fields[1].default.is_some());
+        assert!(!l.fields[2].is_bind && l.fields[2].default.is_none());
+        let tokens = tokenize("layer C { let n: int = other(); }").unwrap();
+        let err = parse(&tokens).unwrap_err();
+        assert!(err.message.contains("the default of field 'n' must be a literal constant"), "{}", err.message);
+        let tokens = tokenize("layer C { @Other let n: int; }").unwrap();
+        assert!(parse(&tokens).unwrap_err().message.contains("expected 'Bind' after '@'"));
+    }
+
+    #[test]
+    fn test_parenthesised_type() {
+        let tokens = tokenize("fn f(a: (fn(int) -> int)?, b: fn(int) -> int?) { }").unwrap();
+        let ast = parse(&tokens).unwrap();
+        let Decl::Function(f) = &ast.declarations[0] else { panic!("expected function") };
+        assert_eq!(f.params[0].ty, Type::Optional(Box::new(Type::Function(vec![Type::Int], Box::new(Type::Int)))));
+        assert_eq!(f.params[1].ty, Type::Function(vec![Type::Int], Box::new(Type::Optional(Box::new(Type::Int)))));
     }
 
     // === Hardening: error paths ===

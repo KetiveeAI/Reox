@@ -733,6 +733,10 @@ pub struct Interpreter {
     env: Environment,
     structs: HashMap<String, StructDecl>,
     functions: HashMap<String, FnDecl>,
+    /// Per layer: the fields a literal may leave out, with the constant
+    /// each one then gets (its default, nil for an optional, zero for a
+    /// number or a bool).
+    layer_defaults: HashMap<String, Vec<(String, Expr)>>,
     /// Variant case names per variant type, for pattern matching.
     variant_cases: HashMap<String, Vec<String>>,
     /// Constructors reachable by name: `Type_Case`, `Type.Case` and, when
@@ -750,6 +754,7 @@ impl Interpreter {
             env: Environment::new(),
             structs: HashMap::new(),
             functions: HashMap::new(),
+            layer_defaults: HashMap::new(),
             variant_cases: HashMap::new(),
             case_ctors: HashMap::new(),
             call_depth: 0,
@@ -809,6 +814,24 @@ impl Interpreter {
                     self.env.define(&c.name, val);
                 },
                 Decl::Layer(l) => {
+                    let mut defaults = Vec::new();
+                    for field in &l.fields {
+                        let value = match (&field.default, &field.ty) {
+                            (Some(default), _) => Some(default.clone()),
+                            (None, Type::Optional(_)) => Some(Expr::Nil(field.span)),
+                            (None, Type::Bool) => Some(Expr::Literal(Literal::Bool(false, field.span))),
+                            (None, Type::Float) => Some(Expr::Literal(Literal::Float(0.0, field.span))),
+                            (None, Type::Int | Type::I8 | Type::U8 | Type::I16 | Type::U16 | Type::I32
+                                | Type::U32 | Type::I64 | Type::U64 | Type::USize) => {
+                                Some(Expr::Literal(Literal::Int(0, field.span)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(value) = value {
+                            defaults.push((field.name.clone(), value));
+                        }
+                    }
+                    self.layer_defaults.insert(l.name.clone(), defaults);
                     for method in &l.methods {
                         let mangled = format!("{}_{}", l.name, method.name);
                         self.functions.insert(mangled, method.clone());
@@ -1353,6 +1376,14 @@ impl Interpreter {
             Expr::StructLit(n, fs, _) => {
                 let mut m = HashMap::new();
                 for (k,v) in fs { m.insert(k.clone(), self.expr(v)?); }
+                if let Some(defaults) = self.layer_defaults.get(n).cloned() {
+                    for (field, default) in &defaults {
+                        if !m.contains_key(field) {
+                            let value = self.expr(default)?;
+                            m.insert(field.clone(), value);
+                        }
+                    }
+                }
                 Ok(Value::Struct{name:n.clone(),fields:m})
             },
             Expr::Match(x, arms, _) => {

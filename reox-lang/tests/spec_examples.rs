@@ -613,8 +613,10 @@ fn a_wrong_use_of_a_function_value_is_an_error() {
          "return type mismatch: expected 'int', found 'string'"),
         ("fn_throws", "fn risky() throws -> int { return 1; }\nfn main() { let f = risky; }\n",
          "'risky' throws and cannot be used as a value"),
-        ("fn_optional", "fn main() { let f: fn()? = nil; }\n",
-         "is not supported yet"),
+        ("fn_optional_call", "fn main() { let f: fn()? = nil; f(); }\n",
+         "is not callable"),
+        ("fn_optional_extern", "extern fn set_cb(cb: fn(int)?);\nfn main() { }\n",
+         "optional function type '(fn(int) -> void)?' cannot be used in the signature of extern fn 'set_cb'"),
         ("fn_not_callable", "fn main() { let n: int = 3; n(1); }\n",
          "'int' is not callable"),
         ("fn_extern_string", "extern fn set_cb(cb: fn(string));\nfn main() { }\n",
@@ -627,6 +629,108 @@ fn a_wrong_use_of_a_function_value_is_an_error() {
     for (name, source, expected) in cases {
         let msg = compile_error(name, source);
         assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+#[test]
+fn optional_functions_example_runs() {
+    run_in_interpreter("optional_functions.rx");
+    if let Some(out) = run_in_c("optional_functions.rx") {
+        assert_eq!(out, "11 -1 8 -1\nfalse true\n-1\n4\n17\n-1\n14\n16\n");
+    }
+}
+
+/// Signals, field defaults and `@Bind` change counting. The interpreter
+/// has no `rx_bind_*` functions, so this example runs as C only.
+#[test]
+fn layer_signals_example_runs() {
+    if let Some(out) = run_in_c("layer_signals.rx") {
+        assert_eq!(
+            out,
+            "count 5 3 0\n8\nchanged 11\nchanged 14\ncleared\ntotal 0 1\n7\ntrue false\nfalse\ntrue\n"
+        );
+    }
+}
+
+#[test]
+fn signals_and_defaults_work_in_the_interpreter() {
+    let source = "\
+layer Counter {
+    @Bind let n: int = 5;
+    let label: string = \"count\";
+    let off: bool;
+    signal changed: int;
+    signal cleared;
+    mut fn bump() { self.n = self.n + 1; emit changed(self.n); emit cleared; }
+}
+fn main() {
+    let mut c = Counter {};
+    c.bump();
+    c.changed = action(v: int) { println(\"changed \" + str(v)); };
+    c.bump();
+    println(c.label + \" \" + str(c.n) + \" \" + str(c.off));
+}
+";
+    let dir = std::env::temp_dir().join(format!("reox-spec-{}-signals_interp", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("signals.rx");
+    std::fs::write(&path, source).expect("write source");
+    let out = Command::new(env!("CARGO_BIN_EXE_reoxc")).arg(&path).arg("--run").output().expect("run reoxc");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "changed 7\ncount 7 false\n");
+}
+
+#[test]
+fn a_wrong_use_of_a_layer_feature_is_an_error() {
+    let cases = [
+        ("emit_outside", "fn main() { emit done; }\n", "'emit' is only allowed inside a layer"),
+        ("emit_unknown", "layer L { signal a; fn f() { emit b; } }\nfn main() { }\n", "layer 'L' has no signal 'b'"),
+        ("emit_payload", "layer L { signal a: int; fn f() { emit a(\"x\"); } }\nfn main() { }\n",
+         "argument 1 type mismatch: expected 'int', found 'string'"),
+        ("emit_missing_payload", "layer L { signal a: int; fn f() { emit a; } }\nfn main() { }\n",
+         "expected 1 arguments, found 0"),
+        ("signal_handler_type", "layer L { signal a: int; }\nfn main() { let mut l = L {}; l.a = action(s: string) { }; }\n",
+         "cannot assign"),
+        ("default_not_constant", "fn one() -> int { return 1; }\nlayer L { let n: int = one(); }\nfn main() { }\n",
+         "the default of field 'n' must be a literal constant"),
+        ("default_type", "layer L { let n: int = \"x\"; }\nfn main() { }\n",
+         "the default of field 'n' is 'string', but the field is 'int'"),
+        ("mut_body", "layer L { @Bind let n: int = 0; mut fn body() -> int { self.n = 1; return 0; } }\nfn main() { }\n",
+         "'body' of layer 'L' cannot be a 'mut fn'"),
+        ("body_writes", "layer L { @Bind let n: int = 0; fn body() -> int { self.n = 1; return 0; } }\nfn main() { }\n",
+         "cannot assign through 'self' in method 'body' of 'L'"),
+        ("bind_unknown", "layer L { @State let n: int = 0; }\nfn main() { }\n", "expected 'Bind' after '@'"),
+    ];
+    for (name, source, expected) in cases {
+        let msg = compile_error(name, source);
+        assert!(msg.contains(expected), "{}: {}", name, msg);
+    }
+}
+
+/// A value struct is the action's own copy, so the rule for layers and
+/// `ref struct`s (an action may change them from any method) does not
+/// reach it.
+#[test]
+fn an_action_in_a_method_may_change_only_a_shared_object() {
+    let msg = compile_error("value_self", "struct P { x: int fn f() -> fn() { return action() { self.x = 1; }; } }\nfn main() { }\n");
+    assert!(msg.contains("cannot change 'self' inside an action"), "{}", msg);
+    let source = "\
+ref struct Model {
+    count: int
+    fn adder() -> fn() { return action() { self.count = self.count + 1; }; }
+}
+fn main() {
+    let m = Model { count: 1 };
+    let add = m.adder();
+    add();
+    add();
+    println(str(m.count));
+}
+";
+    if let Some((ok, out, err)) = run_source_in_c("shared_self_action", source) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "3\n");
     }
 }
 
