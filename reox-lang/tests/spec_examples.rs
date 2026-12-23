@@ -734,6 +734,36 @@ fn main() {
     }
 }
 
+/// An action is generated as a function of its own. It must count `@Bind`
+/// writes and fill in layer field defaults exactly like the code around it.
+#[test]
+fn bind_writes_and_field_defaults_work_inside_an_action() {
+    let source = "\
+extern fn rx_bind_change_count() -> int;
+layer Counter {
+    @Bind let n: int = 5;
+    let step: int = 2;
+    fn adder() -> fn() { return action() { self.n = self.n + self.step; }; }
+}
+fn main() {
+    let mut c = Counter {};
+    let add = c.adder();
+    add();
+    add();
+    let outside = action() { c.n += 1; };
+    outside();
+    println(str(c.n) + \" \" + str(rx_bind_change_count()));
+    let make = action() -> Counter { return Counter {}; };
+    let made = make();
+    println(str(made.n) + \" \" + str(made.step));
+}
+";
+    if let Some((ok, out, err)) = run_source_in_c("bind_in_action", source) {
+        assert!(ok, "{}", err);
+        assert_eq!(out, "10 3\n5 2\n");
+    }
+}
+
 #[test]
 fn spec_example_sources_are_in_the_corpus_directory() {
     assert!(Path::new(&crate_root().join("tests/spec/shapes.rx")).is_file());
