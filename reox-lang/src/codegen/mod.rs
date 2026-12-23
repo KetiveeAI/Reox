@@ -3502,6 +3502,8 @@ impl CodeGen {
         // Generate the body with its own function state.
         let mut body_gen = CodeGen::for_target(self.target);
         body_gen.structs = self.structs.clone();
+        body_gen.bind_fields = self.bind_fields.clone();
+        body_gen.field_defaults = self.field_defaults.clone();
         body_gen.fns = self.fns.clone();
         body_gen.globals = self.globals.clone();
         body_gen.aliases = self.aliases.clone();
