@@ -108,7 +108,7 @@
             "patterns": [
                 {
                     "name": "keyword.control.reox",
-                    "match": "\\b(if|else|while|for|in|match|when|return|break|continue|loop|guard|defer|try|catch|throw|where)\\b"
+                    "match": "\\b(if|else|while|for|in|match|when|return|break|continue|loop|guard|defer|try|catch|throw|where|as)\\b"
                 },
                 {
                     "name": "keyword.declaration.reox",
@@ -116,7 +116,7 @@
                 },
                 {
                     "name": "keyword.modifier.reox",
-                    "match": "\\b(mut|pub|const|static|effect)\\b"
+                    "match": "\\b(mut|pub|const|static|effect|ref|weak|throws)\\b"
                 },
                 {
                     "name": "constant.language.boolean.reox",
