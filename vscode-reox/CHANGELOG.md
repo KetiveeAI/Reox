@@ -10,8 +10,8 @@
 - The package no longer carries the TypeScript source, source maps or build settings.
 - Open VSX releases are published by the `Release` workflow (target `extension`) with trusted
   publishing; no access token is stored.
-- The same workflow run also publishes to the Visual Studio Marketplace, with the publisher's token
-  from the repository secret `VSCE_PAT` (added after 1.3.2 was released).
+- The same workflow run also publishes to the Visual Studio Marketplace, with trusted publishing as
+  well (added after 1.3.2 was released).
 
 ---
 
