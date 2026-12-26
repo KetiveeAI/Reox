@@ -1,0 +1,42 @@
+// A panel is a layer that also names a window. With `title` and `size` it
+// gets `static fn run() -> int`, which creates one panel and hands the
+// window to the UI module in scope: `ui_run_panel`. Here a stand-in module
+// function builds the view twice, the way a UI module builds it again after
+// a change.
+
+ref struct View {
+    text: string
+}
+
+fn ui_run_panel(title: string, width: int, height: int, build: fn() -> View) -> int {
+    let first = build();
+    println(title + " " + str(width) + "x" + str(height) + " " + first.text);
+    let second = build();
+    println(second.text);
+    return 0;
+}
+
+const WIDTH: int = 240;
+
+panel Main {
+    title: "Counter",
+    size: (WIDTH, 80 * 2),
+    @Bind let n: int = 5;
+    let step: int = 2;
+
+    fn root() -> View {
+        self.bump();
+        return View { text: "n=" + str(self.n) };
+    }
+
+    fn bump() {
+        let add = action() {
+            self.n = self.n + self.step;
+        };
+        add();
+    }
+}
+
+fn main() -> int {
+    return Main.run();
+}

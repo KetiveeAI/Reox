@@ -404,24 +404,52 @@ c.bump();                          // prints 8
 
 ### Panel — Window
 
+Test: `reox-lang/tests/spec/panel.rx`.
+
+A panel is a layer that also names a window. Everything a layer has (fields,
+`@Bind`, signals, methods) works in a panel the same way.
+
 ```reox
-panel MainWindow {
-    title: "Calculator",
-    size: (400, 300),
+import nxui;
+
+panel Main {
+    title: "Counter",
+    size: (240, 160),
+
+    @Bind let n: int = 0;
 
     fn root() -> View {
-        let stack = vstack(10.0);
-        let input = text_field("Enter number");
-        let btn = button_view("Calculate");
-        let output = text_view("Result: ");
-
-        view_add_child(stack, input);
-        view_add_child(stack, btn);
-        view_add_child(stack, output);
-        return stack;
+        return ui_vstack(8, [
+            ui_label(str(self.n)),
+            ui_button("+", action() { self.n = self.n + 1; })
+        ]);
     }
 }
+
+fn main() -> int {
+    return Main.run();
+}
 ```
+
+- **`title`** is a string and **`size`** is `(width, height)` in pixels. Both
+  are ordinary expressions. They are properties of the panel, not fields: in
+  a panel `name: value` is a property, and a field is written
+  `let name: Type;`. Any other property name is a compile error.
+- **`fn root() -> View`** describes what the window shows. It takes no
+  parameters and is not `static`, `mut fn`, `async` or `throws`.
+- **`Name.run()`** is generated: `static fn run() -> int`. It creates one
+  panel and calls
+  `ui_run_panel(title, width, height, action() -> View { return panel.root(); })`.
+  The compiler knows nothing else about windows. `ui_run_panel` comes from
+  the UI module in scope (on NeolyxOS, `import nxui;`); it opens the window,
+  calls the action whenever the view must be built, and returns when the
+  window closes. Without such a module `run` does not compile:
+  `undefined variable 'ui_run_panel'`.
+- `root` returns whatever type the module's `ui_run_panel` takes; a mismatch
+  is an ordinary type error.
+- A panel must not define `run` itself.
+- **A panel with neither `title` nor `size`** is a layer and nothing more: it
+  gets no `run`. Giving only one of the two is a compile error.
 
 ### Protocol — Interface
 

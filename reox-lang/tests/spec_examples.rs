@@ -652,6 +652,23 @@ fn layer_signals_example_runs() {
     }
 }
 
+/// A panel with a title and a size gets `run`, which calls the UI
+/// module's `ui_run_panel` with an action that builds the view.
+#[test]
+fn panel_example_runs() {
+    if let Some(out) = run_in_c("panel.rx") {
+        assert_eq!(out, "Counter 240x160 n=7\nn=9\n");
+    }
+}
+
+#[test]
+fn a_panel_without_a_ui_module_is_an_error() {
+    let source = "panel Main { title: \"T\", size: (1, 2), fn root() -> int { return 1; } }\nfn main() { Main.run(); }\n";
+    let errors = compile_error("panel_no_module", source);
+    assert!(errors.contains("undefined variable 'ui_run_panel'"), "{}", errors);
+    assert!(errors.contains("import nxui"), "{}", errors);
+}
+
 #[test]
 fn signals_and_defaults_work_in_the_interpreter() {
     let source = "\

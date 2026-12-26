@@ -16,7 +16,7 @@ use crate::parser::{
     FnDecl, StructDecl, ExternDecl, Block, Type, LetStmt,
     ReturnStmt, IfStmt, WhileStmt, ForStmt, GuardStmt, DeferStmt,
     TryCatchStmt, ThrowStmt, CompoundOp,
-    VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl, PanelDecl, ConstDecl, TypeParam, Field,
+    VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl, ConstDecl, TypeParam, Field,
     builtin_method, builtin_method_names, BUILTIN_ARRAY, BUILTIN_MAP, BUILTIN_METHODS, BUILTIN_STRING,
 };
 use crate::lexer::Span;
@@ -1641,7 +1641,6 @@ impl TypeChecker {
                 Decl::Struct(s) => (&s.name, s.span.file, s.is_pub),
                 Decl::Variant(v) => (&v.name, v.span.file, v.is_pub),
                 Decl::Layer(l) => (&l.name, l.span.file, l.is_pub),
-                Decl::Panel(p) => (&p.name, p.span.file, p.is_pub),
                 Decl::Typealias(t) => (&t.name, t.span.file, t.is_pub),
                 Decl::Function(f) => (&f.name, f.span.file, f.is_pub),
                 Decl::Extern(e) => (&e.name, e.span.file, true),
@@ -1660,7 +1659,6 @@ impl TypeChecker {
                 Decl::Struct(s) => self.register_struct(s),
                 Decl::Variant(v) => self.register_variant(v),
                 Decl::Layer(l) => self.register_layer(l),
-                Decl::Panel(p) => self.register_panel(p),
                 Decl::Typealias(t) => {
                     let resolved = self.resolve_parser_type(&t.target, &t.span);
                     self.type_aliases.insert(t.name.clone(), resolved.clone());
@@ -1708,11 +1706,6 @@ impl TypeChecker {
                 Decl::Layer(l) => {
                     for method in &l.methods {
                         self.register_method(&l.name, method);
-                    }
-                }
-                Decl::Panel(p) => {
-                    for method in &p.methods {
-                        self.register_method(&p.name, method);
                     }
                 }
                 Decl::Const(c) => {
@@ -1796,10 +1789,6 @@ impl TypeChecker {
                     methods: l.methods.iter().map(|m| self.check_method(&l.name, m)).collect(),
                     ..l.clone()
                 }),
-                Decl::Panel(p) => Decl::Panel(PanelDecl {
-                    methods: p.methods.iter().map(|m| self.check_method(&p.name, m)).collect(),
-                    ..p.clone()
-                }),
                 Decl::Const(c) => Decl::Const(ConstDecl {
                     value: Lowerer::new(&global_resolutions).expr(&c.value),
                     ..c.clone()
@@ -1874,7 +1863,6 @@ impl TypeChecker {
             Decl::Protocol(p) => p.span.file,
             Decl::Extension(e) => e.span.file,
             Decl::Layer(l) => l.span.file,
-            Decl::Panel(p) => p.span.file,
             Decl::Const(c) => c.span.file,
             Decl::Typealias(t) => t.span.file,
             Decl::GlobalVar(g) => g.span.file,
@@ -2012,10 +2000,6 @@ impl TypeChecker {
             mutable: false,
             kind: SymbolKind::Struct,
         });
-    }
-
-    fn register_panel(&mut self, p: &PanelDecl) {
-        self.register_nominal(&p.name, TypeKind::Panel, HashMap::new(), &p.span);
     }
 
     /// Record a method of `type_name`. The C symbol is `TypeName_method`.
@@ -2602,10 +2586,14 @@ impl TypeChecker {
                     self.record(SiteKind::Ident, *span, Resolution::ImplicitSelf);
                     field_ty
                 } else {
-                    self.errors.push(TypeError::new(
-                        format!("undefined variable '{}'", name),
-                        span,
-                    ));
+                    let mut error = TypeError::new(format!("undefined variable '{}'", name), span);
+                    if name == "ui_run_panel" {
+                        // The generated `run` of a panel calls it.
+                        error = error.with_hint(
+                            "a panel needs a UI module that defines ui_run_panel; on NeolyxOS: import nxui;",
+                        );
+                    }
+                    self.errors.push(error);
                     ResolvedType::Error
                 }
             }
@@ -3883,7 +3871,7 @@ mod tests {
     fn layers_and_panels_have_self_too() {
         let ok = check_source(r#"
             layer Button { let label: string; signal on_click; fn title() -> string { return self.label; } }
-            panel Main { title: "x", fn root() -> int { return 1; } static fn version() -> int { return 2; } }
+            panel Main { fn root() -> int { return 1; } static fn version() -> int { return 2; } }
             fn main() { let b = Button { label: "ok" }; let t: string = b.title(); let r: int = Main.version(); }
         "#);
         assert!(ok.is_ok(), "{:?}", ok.err());

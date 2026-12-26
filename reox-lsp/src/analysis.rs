@@ -517,9 +517,15 @@ impl<'a> Indexer<'a> {
             }
             Decl::Layer(l) => {
                 let end = self.brace_end(l.span.start);
-                let detail = format!("layer {}", l.name);
-                let idx = self.push(&l.name, SymKind::Layer, detail, l.span, end, None, None);
+                let (word, kind) = if l.is_panel { ("panel", SymKind::Panel) } else { ("layer", SymKind::Layer) };
+                let detail = format!("{} {}", word, l.name);
+                let idx = self.push(&l.name, kind, detail, l.span, end, None, None);
                 for field in &l.fields {
+                    // A signal is also stored as a field; it is listed
+                    // once, as a signal, below.
+                    if l.signals.iter().any(|s| s.name == field.name) {
+                        continue;
+                    }
                     let detail = format!("{}.{}: {}", l.name, field.name, type_to_string(&field.ty));
                     let fend = self.stmt_end(field.span.start);
                     self.push(&field.name, SymKind::Field, detail, field.span, fend, None, Some(idx));
@@ -546,14 +552,6 @@ impl<'a> Indexer<'a> {
                         self.param(p, (body_start, gend), Some(gidx));
                     }
                     self.block(&g.body, Some(gidx));
-                }
-            }
-            Decl::Panel(p) => {
-                let end = self.brace_end(p.span.start);
-                let detail = format!("panel {}", p.name);
-                let idx = self.push(&p.name, SymKind::Panel, detail, p.span, end, None, None);
-                for m in &p.methods {
-                    self.function(m, SymKind::Method, Some(idx), "fn ");
                 }
             }
             Decl::Const(c) => {
