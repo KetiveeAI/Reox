@@ -4,16 +4,14 @@
 # Run by hand with target "extension", it instead publishes the VS Code
 # extension (vscode-reox) to Open VSX and the Visual Studio Marketplace.
 #
-# Open VSX accepts this workflow file of this repository as a trusted
+# Both stores accept this workflow file of this repository as a trusted
 # publisher, so no access token is stored: the job proves who it is with a
-# short-lived GitHub OIDC token. The registration there must read owner
-# KetiveeAI, repository Reox, workflow release.yml, exactly as written here;
-# renaming this file breaks it.
-#
-# The Marketplace has no such registration: it needs the publisher's access
-# token in the repository secret VSCE_PAT. That token expires (a year at
-# most); when it does, the Marketplace step fails and the secret must be
-# replaced.
+# short-lived GitHub OIDC token (permission id-token: write). The
+# registration at each store must read owner KetiveeAI, repository Reox,
+# workflow release.yml, exactly as written here; renaming this file breaks
+# both.
+#   Open VSX:    open-vsx.org/user-settings/trusted-publishers
+#   Marketplace: marketplace.visualstudio.com/manage/publishers/ketiveeai/trustedpublishing
 
 name: Release
 
@@ -354,23 +352,14 @@ jobs:
 
       # Runs even when the Open VSX step failed, so one store's trouble does
       # not hold back the other; a version already there is skipped.
-      - name: Publish to Visual Studio Marketplace
+      - name: Publish to Visual Studio Marketplace (trusted publishing)
         if: ${{ !cancelled() }}
-        env:
-          VSCE_PAT_RAW: ${{ secrets.VSCE_PAT }}
         run: |
           if [ ! -f reox-language.vsix ]; then
             echo "::error::No package was built, nothing to publish."
             exit 1
           fi
-          # The secret may end in a newline when it was set from a file.
-          VSCE_PAT="$(printf '%s' "$VSCE_PAT_RAW" | tr -d '\r\n ')"
-          if [ -z "$VSCE_PAT" ]; then
-            echo "::error::The repository secret VSCE_PAT is not set."
-            exit 1
-          fi
-          export VSCE_PAT
-          npx --yes @vscode/vsce@4.1.1 publish -i reox-language.vsix --skip-duplicate
+          npx --yes @vscode/vsce@4.1.1 publish -i reox-language.vsix --oidc --skip-duplicate
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
