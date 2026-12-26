@@ -1,10 +1,16 @@
 # Development files
-node_modules/
 *.log
 .vscode/
 .git/
 bun.lock
 package-lock.json
+tsconfig.json
+src/
+out/**/*.map
+*.vsix
+
+# node_modules is NOT ignored: the extension loads vscode-languageclient at
+# run time, and vsce packs only the production dependencies from it.
 
 # Source assets (not needed in package)
 assets/

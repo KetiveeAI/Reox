@@ -200,7 +200,7 @@ function registerFallbackProviders(context) {
                 'extern', 'import', 'async', 'await', 'protocol', 'extension', 'typealias'
             ];
             // Modifiers
-            const modifiers = ['mut', 'pub', 'const', 'static', 'effect'];
+            const modifiers = ['mut', 'pub', 'const', 'static', 'effect', 'ref', 'weak', 'throws'];
             // Gesture keywords (REOX-specific)
             const gestures = ['gesture', 'on_tap', 'on_pan', 'on_swipe', 'on_pinch', 'on_rotate'];
             // Other keywords

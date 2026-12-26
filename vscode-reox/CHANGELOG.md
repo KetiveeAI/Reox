@@ -1,3 +1,18 @@
+## [1.3.2] - 2026-12-26
+
+### Fixed
+- The package now contains the language client library. 1.3.0 and 1.3.1 were packaged without it and
+  could not start; neither was published.
+
+### Changed
+- Highlighting and completion know `as`, `ref`, `weak` and `throws`.
+- Needs VS Code 1.82 or newer, which the language client library already required.
+- The package no longer carries the TypeScript source, source maps or build settings.
+- Open VSX releases are published by the `Release` workflow (target `extension`) with trusted
+  publishing; no access token is stored.
+
+---
+
 ## [1.3.1] - 2026-11-08
 
 ### Added

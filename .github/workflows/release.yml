@@ -1,5 +1,11 @@
 # Reox Language - Cross-Platform Release Workflow
-# Builds and packages reoxc for Windows, macOS, and Linux
+# Builds and packages reoxc for Windows, macOS, and Linux.
+#
+# Run by hand with target "extension", it instead publishes the VS Code
+# extension (vscode-reox) to Open VSX. Open VSX accepts this workflow file of
+# this repository as a trusted publisher, so no access token is stored: the
+# job proves who it is with a short-lived GitHub OIDC token. Renaming this
+# file breaks that registration.
 
 name: Release
 
@@ -13,6 +19,13 @@ on:
         description: "Version to release (e.g., 0.5.0-beta)"
         required: true
         default: "0.5.0-beta"
+      target:
+        description: "What to release. For 'extension' the version above is ignored: vscode-reox/package.json decides."
+        type: choice
+        options:
+          - compiler
+          - extension
+        default: compiler
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,6 +33,7 @@ env:
 jobs:
   build-linux:
     name: Build Linux (x64)
+    if: github.event_name == 'push' || inputs.target == 'compiler'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +62,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x64)
+    if: github.event_name == 'push' || inputs.target == 'compiler'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +90,7 @@ jobs:
 
   build-macos:
     name: Build macOS (Universal)
+    if: github.event_name == 'push' || inputs.target == 'compiler'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -295,3 +311,41 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref, 'beta') || contains(github.ref, 'alpha') }}
           generate_release_notes: true
+
+  publish-extension:
+    name: Publish VS Code extension to Open VSX
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'extension'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: vscode-reox
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Package
+        run: npx --yes @vscode/vsce@4.1.1 package -o reox-language.vsix
+
+      - name: Check the package can start
+        run: |
+          unzip -l reox-language.vsix > contents.txt
+          grep -q "extension/out/extension.js" contents.txt
+          grep -q "extension/node_modules/vscode-languageclient/" contents.txt
+
+      - name: Publish to Open VSX (trusted publishing)
+        run: npx --yes ovsx@1.5.0 publish reox-language.vsix --trusted-publishing
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: reox-language-vsix
+          path: vscode-reox/reox-language.vsix
