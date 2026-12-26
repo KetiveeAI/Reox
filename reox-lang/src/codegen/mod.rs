@@ -20,7 +20,7 @@ use crate::parser::{
     FnDecl, StructDecl, ExternDecl, Block, Type, LetStmt,
     ReturnStmt, IfStmt, WhileStmt, ForStmt, GuardStmt, DeferStmt,
     TryCatchStmt, ThrowStmt,
-    VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl, PanelDecl,
+    VariantDecl, ProtocolDecl, ExtensionDecl, LayerDecl,
     ConstDecl, TypealiasDecl, Pattern, MatchArm, builtin_method,
 };
 use crate::cli::Target;
@@ -762,7 +762,6 @@ impl CodeGen {
                 Decl::Struct(s) => self.emit_line(&format!("typedef struct {} {};", s.name, s.name)),
                 Decl::Variant(v) => self.emit_line(&format!("typedef struct {0} {0};", v.name)),
                 Decl::Layer(l) => self.emit_line(&format!("typedef struct {0} {0};", l.name)),
-                Decl::Panel(p) => self.emit_line(&format!("typedef struct {0} {0};", p.name)),
                 _ => {}
             }
         }
@@ -812,10 +811,6 @@ impl CodeGen {
             match decl {
                 Decl::Layer(l) => {
                     self.gen_layer_struct(l);
-                    self.emit_line("");
-                }
-                Decl::Panel(p) => {
-                    self.gen_panel_struct(p);
                     self.emit_line("");
                 }
                 _ => {}
@@ -889,11 +884,6 @@ impl CodeGen {
                         self.gen_method_prototype(&l.name, method);
                     }
                 }
-                Decl::Panel(p) => {
-                    for method in &p.methods {
-                        self.gen_method_prototype(&p.name, method);
-                    }
-                }
                 _ => {}
             }
         }
@@ -931,10 +921,6 @@ impl CodeGen {
                     }
                     Decl::Layer(l) => {
                         g.gen_layer_methods(l)?;
-                    }
-                    Decl::Panel(p) => {
-                        g.gen_panel(p)?;
-                        g.emit_line("");
                     }
                     _ => {}
                 }
@@ -1081,9 +1067,6 @@ impl CodeGen {
                 Decl::Layer(l) => {
                     self.structs.insert(l.name.clone(), StructC::plain(true, Vec::new()));
                 }
-                Decl::Panel(p) => {
-                    self.structs.insert(p.name.clone(), StructC::plain(false, Vec::new()));
-                }
                 Decl::Variant(v) => {
                     self.structs.insert(v.name.clone(), StructC::plain(false, Vec::new()));
                 }
@@ -1157,12 +1140,6 @@ impl CodeGen {
                         self.fns.insert(Self::mangle_method(&l.name, &m.name), sig);
                     }
                 }
-                Decl::Panel(p) => {
-                    for m in &p.methods {
-                        let sig = self.fn_sig(m, false, Some(&p.name));
-                        self.fns.insert(Self::mangle_method(&p.name, &m.name), sig);
-                    }
-                }
                 Decl::Const(c) => {
                     let ty = c.ty.as_ref().map(|t| self.ctype(t)).unwrap_or_else(|| self.infer_type(&c.value));
                     self.globals.insert(c.name.clone(), ty);
@@ -1201,16 +1178,6 @@ impl CodeGen {
     /// Name of the union member that holds a case's payload.
     fn case_member(case: &str) -> String {
         case.to_lowercase()
-    }
-
-    /// A panel has no fields of its own; its struct exists so that panel
-    /// methods can take `self` like every other method.
-    fn gen_panel_struct(&mut self, p: &PanelDecl) {
-        self.emit_line(&format!("struct {} {{", p.name));
-        self.indent();
-        self.emit_line("rx_app_t* app;");
-        self.dedent();
-        self.emit_line("};");
     }
 
     fn gen_method_prototype(&mut self, type_name: &str, f: &FnDecl) {
@@ -1585,45 +1552,6 @@ impl CodeGen {
             self.emit_line("}");
             self.emit_line("");
         }
-        Ok(())
-    }
-
-    fn gen_panel(&mut self, p: &PanelDecl) -> Result<(), CodegenError> {
-        // Generate panel methods
-        for method in &p.methods {
-            self.gen_method(&p.name, method)?;
-            self.emit_line("");
-        }
-
-        // Generate panel setup function
-        self.emit_line(&format!("void {}_setup(void) {{", p.name));
-        self.indent();
-        self.emit_line("rx_app_t* app = rx_app_new();");
-
-        // Emit property assignments
-        for (key, value) in &p.properties {
-            match key.as_str() {
-                "title" => {
-                    self.emit_indent();
-                    self.emit("rx_app_set_title(app, ");
-                    self.gen_expr(value)?;
-                    self.emit(");\n");
-                }
-                "size" => {
-                    self.emit_indent();
-                    self.emit("rx_app_set_size(app, ");
-                    self.gen_expr(value)?;
-                    self.emit(");\n");
-                }
-                _ => {
-                    self.emit_line(&format!("/* panel property: {} */", key));
-                }
-            }
-        }
-
-        self.emit_line("rx_app_run(app);");
-        self.dedent();
-        self.emit_line("}");
         Ok(())
     }
 

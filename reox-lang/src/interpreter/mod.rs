@@ -837,12 +837,6 @@ impl Interpreter {
                         self.functions.insert(mangled, method.clone());
                     }
                 },
-                Decl::Panel(p) => {
-                    for method in &p.methods {
-                        let mangled = format!("{}_{}", p.name, method.name);
-                        self.functions.insert(mangled, method.clone());
-                    }
-                },
                 Decl::Extension(ext) => {
                     for method in &ext.methods {
                         let mangled = format!("{}_{}", ext.target, method.name);

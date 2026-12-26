@@ -22,7 +22,6 @@ pub enum Decl {
     Protocol(ProtocolDecl),
     Extension(ExtensionDecl),
     Layer(LayerDecl),
-    Panel(PanelDecl),
     Const(ConstDecl),
     Typealias(TypealiasDecl),
     GlobalVar(LetStmt),
@@ -569,6 +568,9 @@ pub struct LayerDecl {
     pub signals: Vec<SignalField>,
     pub methods: Vec<FnDecl>,
     pub gestures: Vec<GestureHandler>,
+    /// Declared with `panel`: a layer that also names a window (`title`,
+    /// `size`) and has the generated `static fn run() -> int`.
+    pub is_panel: bool,
     pub is_pub: bool,
     pub span: Span,
 }
@@ -587,16 +589,6 @@ pub struct GestureHandler {
     pub kind: String,
     pub params: Vec<Param>,
     pub body: Block,
-    pub span: Span,
-}
-
-/// Panel declaration (top-level window)
-#[derive(Debug, Clone)]
-pub struct PanelDecl {
-    pub name: String,
-    pub properties: Vec<(String, Expr)>,
-    pub methods: Vec<FnDecl>,
-    pub is_pub: bool,
     pub span: Span,
 }
 

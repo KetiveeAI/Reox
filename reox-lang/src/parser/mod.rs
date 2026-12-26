@@ -287,7 +287,7 @@ impl<'a> Parser<'a> {
             TokenKind::Protocol => self.parse_protocol_decl(false).map(Decl::Protocol),
             TokenKind::Extension => self.parse_extension_decl().map(Decl::Extension),
             TokenKind::Layer => self.parse_layer_decl(false).map(Decl::Layer),
-            TokenKind::Panel => self.parse_panel_decl(false).map(Decl::Panel),
+            TokenKind::Panel => self.parse_layer_like(false, true).map(Decl::Layer),
             TokenKind::Const => self.parse_const_decl(false).map(Decl::Const),
             TokenKind::Typealias => self.parse_typealias_decl(false).map(Decl::Typealias),
             TokenKind::Pub => self.parse_pub_decl(),
@@ -1659,10 +1659,40 @@ impl<'a> Parser<'a> {
 
     /// Parse: layer Name { fields, signals, fn body() -> View { ... } }
     fn parse_layer_decl(&mut self, is_pub: bool) -> Result<LayerDecl, ParseError> {
+        self.parse_layer_like(is_pub, false)
+    }
+
+    /// Parse a layer, or a panel when `is_panel`.
+    ///
+    /// A panel is a layer that also names a window:
+    ///
+    /// ```text
+    /// panel Main {
+    ///     title: "Counter",
+    ///     size: (240, 160),
+    ///     @Bind let n: int = 0;
+    ///     fn root() -> View { ... }
+    /// }
+    /// ```
+    ///
+    /// With `title` and `size` (both or neither) it gets a generated
+    /// `static fn run() -> int` that creates one panel
+    /// and hands the window to the UI module in scope:
+    /// `ui_run_panel(title, width, height, action() -> R { return panel.root(); })`,
+    /// where `R` is what `root` returns. The compiler knows nothing else
+    /// about windows; the module that defines `ui_run_panel` does.
+    fn parse_layer_like(&mut self, is_pub: bool, is_panel: bool) -> Result<LayerDecl, ParseError> {
         let span = self.peek().span;
-        self.consume(&TokenKind::Layer, "expected 'layer'")?;
+        let word = if is_panel { "panel" } else { "layer" };
+        if is_panel {
+            self.consume(&TokenKind::Panel, "expected 'panel'")?;
+        } else {
+            self.consume(&TokenKind::Layer, "expected 'layer'")?;
+        }
         let name = self.parse_identifier()?;
-        self.consume(&TokenKind::LBrace, "expected '{' after layer name")?;
+        self.consume(&TokenKind::LBrace, &format!("expected '{{' after {} name", word))?;
+        let mut title: Option<Expr> = None;
+        let mut size: Option<(Expr, Expr)> = None;
 
         let mut fields: Vec<Field> = Vec::new();
         let mut signals: Vec<SignalField> = Vec::new();
@@ -1671,6 +1701,42 @@ impl<'a> Parser<'a> {
         let outer_emits = self.layer_emits.replace(Vec::new());
 
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            if is_panel {
+                if let TokenKind::Ident(key) = self.peek_kind().clone() {
+                    // In a panel `name: value` is a window property; a
+                    // field is written `let name: Type`.
+                    let key_span = self.peek().span;
+                    self.advance();
+                    self.consume(&TokenKind::Colon, "expected ':' after the property name")?;
+                    match key.as_str() {
+                        "title" => {
+                            if title.is_some() {
+                                return Err(ParseError::new(format!("panel '{}' gives 'title' more than once", name), key_span));
+                            }
+                            title = Some(self.parse_expression()?);
+                        }
+                        "size" => {
+                            if size.is_some() {
+                                return Err(ParseError::new(format!("panel '{}' gives 'size' more than once", name), key_span));
+                            }
+                            self.consume(&TokenKind::LParen, "expected '(' : the size of a panel is written (width, height)")?;
+                            let width = self.parse_expression()?;
+                            self.consume(&TokenKind::Comma, "expected ',' between the width and the height")?;
+                            let height = self.parse_expression()?;
+                            self.consume(&TokenKind::RParen, "expected ')' after the height")?;
+                            size = Some((width, height));
+                        }
+                        other => {
+                            return Err(ParseError::new(format!("a panel has no property '{}'", other), key_span)
+                                .with_hint("the properties are title and size; a field is written 'let name: Type;'"));
+                        }
+                    }
+                    if !self.match_token(&[TokenKind::Comma]) {
+                        self.match_token(&[TokenKind::Semicolon]);
+                    }
+                    continue;
+                }
+            }
             match self.peek_kind() {
                 TokenKind::Signal => {
                     let sig_span = self.peek().span;
@@ -1781,19 +1847,99 @@ impl<'a> Parser<'a> {
         let emits = std::mem::replace(&mut self.layer_emits, outer_emits).unwrap_or_default();
         for (signal, at) in emits {
             if !signals.iter().any(|s| s.name == signal) {
-                return Err(ParseError::new(format!("layer '{}' has no signal '{}'", name, signal), at)
+                return Err(ParseError::new(format!("{} '{}' has no signal '{}'", word, name, signal), at)
                     .with_hint(format!("declare it in the layer: signal {};", signal)));
             }
         }
         for (i, field) in fields.iter().enumerate() {
             if fields[..i].iter().any(|f| f.name == field.name) {
                 return Err(ParseError::new(
-                    format!("layer '{}' declares '{}' more than once", name, field.name),
+                    format!("{} '{}' declares '{}' more than once", word, name, field.name),
                     field.span,
                 ));
             }
         }
-        Ok(LayerDecl { name, fields, signals, methods, gestures, is_pub, span })
+        // A panel that names no window (neither title nor size) is a layer
+        // and nothing more: it gets no `run`.
+        if is_panel && (title.is_some() || size.is_some()) {
+            methods.push(Self::panel_run_method(&name, title, size, &methods, span)?);
+        }
+        Ok(LayerDecl { name, fields, signals, methods, gestures, is_panel, is_pub, span })
+    }
+
+    /// The `static fn run() -> int` of a panel (see `parse_layer_like`).
+    fn panel_run_method(
+        name: &str,
+        title: Option<Expr>,
+        size: Option<(Expr, Expr)>,
+        methods: &[FnDecl],
+        span: Span,
+    ) -> Result<FnDecl, ParseError> {
+        const PANEL: &str = "__rx_panel";
+        let title = title.ok_or_else(|| {
+            ParseError::new(format!("panel '{}' has no title", name), span).with_hint("add: title: \"...\",")
+        })?;
+        let (width, height) = size.ok_or_else(|| {
+            ParseError::new(format!("panel '{}' has no size", name), span).with_hint("add: size: (width, height),")
+        })?;
+        if let Some(run) = methods.iter().find(|m| m.name == "run") {
+            return Err(ParseError::new(format!("panel '{}' must not define 'run'", name), run.span)
+                .with_hint("every panel gets 'static fn run() -> int', which shows the window"));
+        }
+        let root = methods.iter().find(|m| m.name == "root").ok_or_else(|| {
+            ParseError::new(format!("panel '{}' has no 'root' method", name), span)
+                .with_hint("add: fn root() -> View { ... }; it describes what the window shows")
+        })?;
+        if root.is_static || root.is_mut || !root.params.is_empty() || root.is_async || root.throws {
+            return Err(ParseError::new(format!("'root' of panel '{}' must be a plain 'fn root() -> View'", name), root.span)
+                .with_hint("no parameters, not static, not 'mut fn', not async, no 'throws'"));
+        }
+        let view = root.return_type.clone().ok_or_else(|| {
+            ParseError::new(format!("'root' of panel '{}' must say what it returns", name), root.span)
+                .with_hint("write: fn root() -> View { ... }")
+        })?;
+        // let __rx_panel = Name {};
+        let make = Stmt::Let(LetStmt {
+            name: PANEL.to_string(),
+            mutable: false,
+            ty: None,
+            init: Some(Expr::StructLit(name.to_string(), Vec::new(), span)),
+            is_bind: false,
+            is_weak: false,
+            span,
+        });
+        // action() -> View { return __rx_panel.root(); }
+        let call_root = Expr::Call(
+            Box::new(Expr::Member(Box::new(Expr::Identifier(PANEL.to_string(), span)), "root".to_string(), span)),
+            Vec::new(),
+            span,
+        );
+        let build = Expr::Action(
+            Vec::new(),
+            Some(Box::new(view)),
+            Box::new(Block { statements: vec![Stmt::Return(ReturnStmt { value: Some(call_root), span })], span }),
+            Vec::new(),
+            span,
+        );
+        // return ui_run_panel(title, width, height, build);
+        let run = Expr::Call(
+            Box::new(Expr::Identifier("ui_run_panel".to_string(), span)),
+            vec![title, width, height, build],
+            span,
+        );
+        Ok(FnDecl {
+            name: "run".to_string(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            return_type: Some(Type::Int),
+            body: Block { statements: vec![make, Stmt::Return(ReturnStmt { value: Some(run), span })], span },
+            is_async: false,
+            throws: false,
+            is_pub: true,
+            is_static: true,
+            is_mut: false,
+            span,
+        })
     }
 
     /// Whether `e` may be the default of a layer field: a literal, a
@@ -1807,42 +1953,6 @@ impl<'a> Parser<'a> {
             }
             _ => false,
         }
-    }
-
-    /// Parse: panel Name { title: "...", size: (w, h), fn root() -> View { ... } }
-    fn parse_panel_decl(&mut self, is_pub: bool) -> Result<PanelDecl, ParseError> {
-        let span = self.peek().span;
-        self.consume(&TokenKind::Panel, "expected 'panel'")?;
-        let name = self.parse_identifier()?;
-        self.consume(&TokenKind::LBrace, "expected '{' after panel name")?;
-
-        let mut properties = Vec::new();
-        let mut methods = Vec::new();
-
-        while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
-            match self.peek_kind() {
-                TokenKind::Fn | TokenKind::Pub | TokenKind::Static | TokenKind::Mut => {
-                    methods.push(self.parse_method_decl()?);
-                }
-                TokenKind::Ident(_) => {
-                    // Property: key: value
-                    let key = self.parse_identifier()?;
-                    self.consume(&TokenKind::Colon, "expected ':' after property name")?;
-                    let value = self.parse_expression()?;
-                    properties.push((key, value));
-                    // Optional comma or semicolon separator
-                    if !self.match_token(&[TokenKind::Comma]) {
-                        self.match_token(&[TokenKind::Semicolon]);
-                    }
-                }
-                _ => {
-                    return Err(self.error_here("expected property or 'fn' in panel body"));
-                }
-            }
-        }
-
-        self.consume(&TokenKind::RBrace, "expected '}'")?;
-        Ok(PanelDecl { name, properties, methods, is_pub, span })
     }
 
     /// Parse: const NAME: Type = value;
@@ -1886,7 +1996,7 @@ impl<'a> Parser<'a> {
             TokenKind::Variant => self.parse_variant_decl(true).map(Decl::Variant),
             TokenKind::Protocol => self.parse_protocol_decl(true).map(Decl::Protocol),
             TokenKind::Layer => self.parse_layer_decl(true).map(Decl::Layer),
-            TokenKind::Panel => self.parse_panel_decl(true).map(Decl::Panel),
+            TokenKind::Panel => self.parse_layer_like(true, true).map(Decl::Layer),
             TokenKind::Const => self.parse_const_decl(true).map(Decl::Const),
             TokenKind::Typealias => self.parse_typealias_decl(true).map(Decl::Typealias),
             TokenKind::Async => {
@@ -2534,15 +2644,51 @@ mod tests {
 
     #[test]
     fn test_parse_panel_decl() {
+        // No window properties: a layer and nothing more.
         let tokens = tokenize("panel MainWindow { fn root() { } }").unwrap();
         let ast = parse(&tokens).unwrap();
         match &ast.declarations[0] {
-            Decl::Panel(p) => {
+            Decl::Layer(p) => {
+                assert!(p.is_panel);
                 assert_eq!(p.name, "MainWindow");
                 assert_eq!(p.methods.len(), 1);
-                assert_eq!(p.methods[0].name, "root");
             }
             _ => panic!("expected panel declaration"),
+        }
+
+        // With title and size it also gets `static fn run() -> int`.
+        let source = "panel Main { title: \"T\", size: (240, 160), @Bind let n: int = 0; fn root() -> View { return make(); } }";
+        let tokens = tokenize(source).unwrap();
+        let ast = parse(&tokens).unwrap();
+        match &ast.declarations[0] {
+            Decl::Layer(p) => {
+                assert!(p.is_panel);
+                assert_eq!(p.fields.len(), 1);
+                let run = p.methods.iter().find(|m| m.name == "run").expect("generated run");
+                assert!(run.is_static && run.is_pub);
+                assert_eq!(run.return_type, Some(Type::Int));
+            }
+            _ => panic!("expected panel declaration"),
+        }
+    }
+
+    #[test]
+    fn test_wrong_panels_are_errors() {
+        let cases = [
+            ("panel A { size: (1, 2), fn root() -> int { return 1; } }", "has no title"),
+            ("panel A { title: \"x\", fn root() -> int { return 1; } }", "has no size"),
+            ("panel A { title: \"x\", size: (1, 2) }", "has no 'root' method"),
+            ("panel A { title: \"x\", size: (1, 2), fn root() { } }", "must say what it returns"),
+            ("panel A { title: \"x\", size: (1, 2), fn root(a: int) -> int { return a; } }", "must be a plain"),
+            ("panel A { title: \"x\", size: (1, 2), fn root() -> int { return 1; } fn run() { } }", "must not define 'run'"),
+            ("panel A { title: \"x\", size: 3, fn root() -> int { return 1; } }", "(width, height)"),
+            ("panel A { title: \"x\", title: \"y\", size: (1, 2), fn root() -> int { return 1; } }", "more than once"),
+            ("panel A { color: 3, fn root() -> int { return 1; } }", "no property 'color'"),
+        ];
+        for (source, want) in cases {
+            let tokens = tokenize(source).unwrap();
+            let err = parse(&tokens).expect_err(source);
+            assert!(err.message.contains(want), "{}: {}", source, err.message);
         }
     }
 
@@ -2830,7 +2976,7 @@ mod tests {
         let ast = parse(&tokens).unwrap();
         assert!(matches!(&ast.declarations[0], Decl::Extension(e) if e.methods[0].is_mut));
         assert!(matches!(&ast.declarations[1], Decl::Layer(l) if l.methods[0].is_mut));
-        assert!(matches!(&ast.declarations[2], Decl::Panel(p) if p.methods[0].is_mut));
+        assert!(matches!(&ast.declarations[2], Decl::Layer(p) if p.is_panel && p.methods[0].is_mut));
         let tokens = tokenize("extension P { let x = 1; }").unwrap();
         assert!(parse(&tokens).unwrap_err().message.contains("expected a method in extension body"));
     }
